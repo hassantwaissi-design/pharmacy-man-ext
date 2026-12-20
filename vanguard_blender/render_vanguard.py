@@ -33,17 +33,17 @@ scene.render.image_settings.file_format = "PNG"
 world = bpy.data.worlds.new("W")
 world.use_nodes = True
 bg = world.node_tree.nodes["Background"]
-bg.inputs[0].default_value = (0.010, 0.012, 0.018, 1)
+bg.inputs[0].default_value = (0.030, 0.033, 0.040, 1)
 bg.inputs[1].default_value = 1.0
 scene.world = world
 
-bpy.ops.mesh.primitive_circle_add(radius=6, fill_type="NGON", location=(0, 0, 0))
+bpy.ops.mesh.primitive_circle_add(radius=6, fill_type="NGON", location=(0, 0, -0.07))
 floor = bpy.context.active_object
 fm = bpy.data.materials.new("Floor")
 fm.use_nodes = True
 fb = fm.node_tree.nodes["Principled BSDF"]
-fb.inputs["Base Color"].default_value = (0.010, 0.012, 0.018, 1)
-fb.inputs["Roughness"].default_value = 0.6
+fb.inputs["Base Color"].default_value = (0.035, 0.038, 0.045, 1)
+fb.inputs["Roughness"].default_value = 0.35
 floor.data.materials.append(fm)
 
 
@@ -74,6 +74,23 @@ bd.scale = (14, 1, 1)
 bpy.ops.object.transform_apply(scale=True)
 bd.location = (0, 4.0, 0)
 bd.data.materials.append(fm)
+
+# display base (plinth) with a glowing rim
+pm = bpy.data.materials.new("Plinth"); pm.use_nodes = True
+pb_ = pm.node_tree.nodes["Principled BSDF"]
+pb_.inputs["Base Color"].default_value = (0.02, 0.022, 0.026, 1)
+pb_.inputs["Metallic"].default_value = 0.8
+pb_.inputs["Roughness"].default_value = 0.35
+gm = bpy.data.materials.new("PlinthGlow"); gm.use_nodes = True
+gb_ = gm.node_tree.nodes["Principled BSDF"]
+gb_.inputs["Emission Color"].default_value = (0.05, 0.75, 1.0, 1)
+gb_.inputs["Emission Strength"].default_value = 8
+bpy.ops.mesh.primitive_cylinder_add(radius=0.62, depth=0.07, vertices=96, location=(0, 0, -0.035))
+pl = bpy.context.active_object; pl.data.materials.append(pm)
+bev = pl.modifiers.new("b", "BEVEL"); bev.width, bev.segments = 0.008, 3
+bpy.ops.object.shade_smooth()
+bpy.ops.mesh.primitive_torus_add(major_radius=0.56, minor_radius=0.004, location=(0, 0, 0.001))
+bpy.context.active_object.data.materials.append(gm)
 
 bpy.ops.object.camera_add()
 cam = bpy.context.active_object
@@ -147,16 +164,19 @@ def sheet(paths, cols, title=None, cell_labels=None):
 
 
 # ---- 0. hero shot ------------------------------------------------------------------
-pose_action("Victory")
-shot.hide_render = True
-set_cam(28, dist=4.3, h=0.45, z_target=1.0)
-cam.data.lens = 55
-render(f"{OUT}/vanguard_hero.png", 1000, 1300, 60)
 pose_action("Idle")
-set_cam(-35, dist=3.9, h=0.6, z_target=0.98)
-render(f"{OUT}/vanguard_hero2.png", 1000, 1300, 1)
+shot.hide_render = True
+set_cam(22, dist=4.7, h=0.9, z_target=0.97)
+cam.data.lens = 55
+render(f"{OUT}/vanguard_hero.png", 1000, 1300, 1)
+pose_action("Idle")
+pose_action("Victory")
+set_cam(-30, dist=4.9, h=0.7, z_target=1.05)
+render(f"{OUT}/vanguard_hero2.png", 1000, 1300, 60)
 cam.data.lens = 85
 print("hero done")
+if "hero" in sys.argv:
+    sys.exit(0)
 
 # ---- 1. turnaround (rest pose) ---------------------------------------------------
 rest_pose()

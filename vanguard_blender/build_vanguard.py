@@ -28,7 +28,7 @@ scene.render.fps = 24
 # ----------------------------------------------------------------------------
 # Materials (PBR)
 # ----------------------------------------------------------------------------
-def pbr(name, col, rough, metal, coat=0.0, em=0.0, bump=None):
+def pbr(name, col, rough, metal, coat=0.0, em=0.0, bump=None, wear=False):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -51,13 +51,31 @@ def pbr(name, col, rough, metal, coat=0.0, em=0.0, bump=None):
         nt.links.new(tc.outputs["Object"], tex.inputs["Vector"])
         nt.links.new(tex.outputs["Distance" if bump == "hex" else "Fac"], bn.inputs["Height"])
         nt.links.new(bn.outputs["Normal"], b.inputs["Normal"])
+    if wear:   # chipped paint on convex edges + scuffed roughness (Cycles)
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[1].position = 0.52, 0.58
+        mixc = nt.nodes.new("ShaderNodeMix"); mixc.data_type = "RGBA"
+        mixc.inputs[6].default_value = (*col, 1)
+        mixc.inputs[7].default_value = (0.55, 0.56, 0.58, 1)
+        nt.links.new(geo.outputs["Pointiness"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], mixc.inputs["Factor"])
+        nt.links.new(mixc.outputs[2], b.inputs["Base Color"])
+        tc2 = nt.nodes.new("ShaderNodeTexCoord")
+        nz = nt.nodes.new("ShaderNodeTexNoise"); nz.inputs["Scale"].default_value = 35
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = rough * 0.7, rough * 1.6
+        nt.links.new(tc2.outputs["Object"], nz.inputs["Vector"])
+        nt.links.new(nz.outputs["Fac"], mr.inputs["Value"])
+        nt.links.new(mr.outputs["Result"], b.inputs["Roughness"])
     return m
 
 
 MAT = {
-    "graphite": pbr("V_Graphite", (0.030, 0.034, 0.042), 0.30, 1.0, coat=0.7, bump="noise"),
+    "graphite": pbr("V_Graphite", (0.030, 0.034, 0.042), 0.30, 1.0, coat=0.5, bump="noise", wear=True),
     "titanium": pbr("V_Titanium", (0.420, 0.430, 0.450), 0.28, 1.0, bump="noise"),
-    "accent":   pbr("V_Accent",   (0.850, 0.170, 0.015), 0.32, 0.3, coat=0.6),
+    "accent":   pbr("V_Accent",   (0.850, 0.170, 0.015), 0.32, 0.3, coat=0.6, wear=True),
+    "vent":     pbr("V_Vent",     (1.000, 0.420, 0.060), 0.30, 0.0, em=10.0),
     "suit":     pbr("V_Suit",     (0.010, 0.011, 0.014), 0.55, 0.0, bump="hex"),
     "glow":     pbr("V_Glow",     (0.050, 0.750, 1.000), 0.30, 0.0, em=14.0),
     "visor":    pbr("V_Visor",    (0.020, 0.300, 0.420), 0.05, 0.0, coat=1.0, em=3.0),
@@ -320,35 +338,75 @@ sym("pauldron_lame", "upper_arm_", PAULDRON, 1.352, 1.322, axis=A, th=(-140, 140
 sym("bicep", "upper_arm_", ARM, 1.252, 1.150, axis=A, th=(-160, -24), off=0.012, n=2.2, **P)
 sym("tricep", "upper_arm_", ARM, 1.26, 1.15, axis=A, th=(22, 158), off=0.012, n=2.2, **P)
 sym("elbow", "forearm_", ARM, 1.165, 1.075, axis=A, th=(38, 142), off=0.022, n=2.2, mat="titanium", thick=0.010)
-sym("vambrace_out", "forearm_", ARM, 1.07, 0.875, axis=A, th=(-82, 82), off=0.012, n=2.4, **P)
-sym("vambrace_in", "forearm_", ARM, 1.07, 0.875, axis=A, th=(98, 262), off=0.012, n=2.4, **P)
-sym("vambrace_seam", "forearm_", ARM, 1.05, 0.89, axis=A, th=(-94, -86), off=0.006, mat="glow", thick=0.004)
-sym("wrist_cuff", "forearm_", ARM, 0.875, 0.848, axis=A, off=0.010, mat="titanium", thick=0.008)
+sym("vambrace_out", "forearm_", ARM, 1.07, 0.875, axis=A, th=(-82, 82), off=0.030, n=2.4, **P)
+sym("vambrace_in", "forearm_", ARM, 1.07, 0.875, axis=A, th=(98, 262), off=0.030, n=2.4, **P)
+sym("vambrace_seam", "forearm_", ARM, 1.05, 0.89, axis=A, th=(-94, -86), off=0.022, mat="glow", thick=0.004)
+sym("wrist_cuff", "forearm_", ARM, 0.875, 0.845, axis=A, off=0.034, mat="titanium", thick=0.008)
 sym("hand", "forearm_", HAND, 0.85, 0.703, axis=vert(0.34, -0.005), n=3.5)
 sym("knuckles", "forearm_", HAND, 0.79, 0.735, axis=vert(0.34, -0.005), th=(-62, 62), off=0.006, n=3.5,
     mat="titanium", thick=0.006)
 sym("thumb", "forearm_", [(0.835, .015, .015), (0.79, .017, .017), (0.765, .013, .013), (0.752, .003, .003)],
     0.835, 0.752, axis=vert(0.328, -0.05), n=2.0)
-# right-wrist pulse emitter
-loft("emitter", "forearm.R", [(1.025, .004, .004), (1.012, .024, .024), (0.885, .027, .027), (0.872, .027, .027)],
-     1.025, 0.872, axis=vert(-0.414, 0.0), n=2.0, mat="titanium")
-loft("emitter_glow", "forearm.R", [(0.876, .020, .020), (0.866, .020, .020), (0.862, .003, .003)],
-     0.876, 0.862, axis=vert(-0.414, 0.0), n=2.0, mat="glow")
+# right arm: heavy pulse cannon (replaces the right gauntlet and hand)
+CANNON = [(1.10, .075, .075), (1.06, .105, .100), (0.98, .128, .122), (0.88, .132, .126), (0.78, .122, .118),
+          (0.73, .105, .100), (0.715, .092, .088)]
+CA = vert(-0.34)
+loft("cannon", "forearm.R", CANNON, 1.10, 0.715, axis=CA, n=2.4)
+loft("cannon_ring_a", "forearm.R", CANNON, 0.995, 0.965, axis=CA, n=2.4, off=0.010, mat="accent", thick=0.010)
+loft("cannon_ring_b", "forearm.R", CANNON, 0.80, 0.745, axis=CA, n=2.4, off=0.012, mat="titanium", thick=0.012)
+loft("cannon_seam", "forearm.R", CANNON, 1.05, 0.83, axis=CA, th=(-96, -86), n=2.4, off=0.002, mat="glow", thick=0.003)
+loft("cannon_seam_b", "forearm.R", CANNON, 1.05, 0.83, axis=CA, th=(84, 94), n=2.4, off=0.002, mat="glow", thick=0.003)
+loft("cannon_muzzle", "forearm.R", [(0.74, .078, .078), (0.70, .078, .078)], 0.74, 0.70, axis=CA, n=2.0, mat="suit")
+loft("cannon_core", "forearm.R", [(0.712, .062, .062), (0.704, .062, .062), (0.700, .004, .004)],
+     0.712, 0.700, axis=CA, n=2.0, mat="glow")
+for z in (0.935, 0.905, 0.875):
+    box(f"cannon_vent_{int(z*1000)}", "forearm.R", (-0.34 - 0.126, 0.0, z), (0.006, 0.032, 0.009), "vent", bevel=0.003)
 
 # ---- legs -------------------------------------------------------------------------
 sym("thigh_front", "thigh_", LEG, 0.90, 0.60, axis=LG, th=(-152, -32), off=0.014, n=2.2, **P)
 sym("thigh_out", "thigh_", LEG, 0.92, 0.66, axis=LG, th=(-22, 42), off=0.013, n=2.2, mat="titanium", thick=0.010)
 sym("thigh_back", "thigh_", LEG, 0.88, 0.62, axis=LG, th=(56, 160), off=0.013, n=2.2, **P)
 sym("knee", "shin_", LEG, 0.565, 0.44, axis=LG, th=(-142, -38), off=0.024, n=2.2, mat="titanium", thick=0.010)
-sym("greave_a", "shin_", LEG, 0.43, 0.165, axis=LG, th=(-152, -94), off=0.014, n=2.2, **P)
-sym("greave_b", "shin_", LEG, 0.43, 0.165, axis=LG, th=(-86, -28), off=0.014, n=2.2, **P)
-sym("greave_seam", "shin_", LEG, 0.41, 0.19, axis=LG, th=(-95, -85), off=0.006, mat="glow", thick=0.004)
-sym("calf", "shin_", LEG, 0.42, 0.18, axis=LG, th=(28, 152), off=0.013, n=2.2, **P)
-sym("ankle", "shin_", LEG, 0.172, 0.12, axis=LG, off=0.012, mat="titanium", thick=0.010)
-sym("boot", "foot_", BOOT, 0.078, -0.215, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z, n=3.4)
-sym("boot_toe", "foot_", BOOT, -0.06, -0.205, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z,
-    th=(20, 160), off=0.006, n=3.4, mat="titanium", thick=0.006)
-box("sole", "foot_", (0.11, -0.075, 0.012), (0.056, 0.142, 0.012), "suit", bevel=0.006, mirror=True)
+GREAVE = [(0.45, .086, .090), (0.36, .097, .102, 0, .006), (0.26, .110, .114), (0.17, .128, .134, 0, -.010),
+          (0.115, .134, .142, 0, -.020)]
+BOOT = [(0.095, .020, .020, 0, .080), (0.075, .062, .066, 0, .078), (0.03, .074, .080, 0, .082),
+        (-0.05, .076, .068, 0, .070), (-0.14, .070, .050, 0, .052), (-0.21, .060, .038, 0, .040),
+        (-0.24, .015, .012, 0, .035)]
+sym("greave_front", "shin_", GREAVE, 0.44, 0.115, axis=LG, th=(-154, -26), n=2.5, **P)
+sym("greave_out", "shin_", GREAVE, 0.42, 0.115, axis=LG, th=(-19, 24), n=2.5, mat="titanium", thick=0.010)
+sym("greave_in", "shin_", GREAVE, 0.42, 0.115, axis=LG, th=(161, 199), n=2.5, mat="titanium", thick=0.010)
+sym("greave_back", "shin_", GREAVE, 0.44, 0.115, axis=LG, th=(31, 154), n=2.5, **P)
+sym("greave_glow_a", "shin_", GREAVE, 0.40, 0.13, axis=LG, th=(-24.5, -20.5), n=2.5, off=-0.005, mat="glow", thick=0.004)
+sym("greave_glow_b", "shin_", GREAVE, 0.40, 0.13, axis=LG, th=(-159.5, -155.5), n=2.5, off=-0.005, mat="glow", thick=0.004)
+box("greave_vent", "shin_", (0.11, -0.104, 0.33), (0.022, 0.006, 0.034), "vent", bevel=0.004, mirror=True)
+sym("boot", "foot_", BOOT, 0.095, -0.24, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z, n=3.4)
+sym("boot_toe", "foot_", BOOT, -0.075, -0.235, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z,
+    th=(20, 160), off=0.007, n=3.4, mat="titanium", thick=0.007)
+sym("boot_band", "foot_", BOOT, 0.06, -0.06, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z,
+    th=(-35, 35), off=0.006, n=3.4, mat="accent", thick=0.006)
+box("sole", "foot_", (0.11, -0.075, 0.012), (0.074, 0.168, 0.012), "suit", bevel=0.006, mirror=True)
+
+for nm in ("hand", "thumb", "knuckles", "vambrace_out", "vambrace_in", "vambrace_seam", "wrist_cuff"):
+    ob = bpy.data.objects.get("VG_" + nm + ".R")
+    if ob:
+        bpy.data.objects.remove(ob)
+
+# ---- stylised proportions: big helmet, chunky shoulders / gauntlets / boots
+def restyle(prefixes, scale, pivot):
+    for ob in [o for o in bpy.data.objects if o.type == "MESH" and o.name.startswith(prefixes)]:
+        side = -1 if ob.name.endswith(".R") else 1
+        pv = Vector((pivot[0] * side, pivot[1], pivot[2]))
+        for v in ob.data.vertices:
+            d = v.co - pv
+            v.co = pv + Vector((d.x * scale[0], d.y * scale[1], d.z * scale[2]))
+
+
+restyle(("VG_helm", "VG_head_core"), (1.24, 1.20, 1.18), (0, 0, 1.585))
+restyle(("VG_pauldron",), (1.22, 1.18, 1.15), (0.34, 0, 1.42))
+restyle(("VG_vambrace", "VG_wrist_cuff", "VG_hand", "VG_thumb", "VG_knuckles"), (1.22, 1.22, 1.0), (0.34, 0, 0.9))
+restyle(("VG_cannon",), (1.12, 1.12, 1.0), (-0.34, 0, 0.9))
+restyle(("VG_greave",), (1.2, 1.2, 1.0), (0.11, 0, 0.3))
+restyle(("VG_boot", "VG_sole"), (1.15, 1.12, 1.15), (0.11, -0.07, 0.0))
 
 # Pulse shot (own little animation, used in the Shoot clip)
 bpy.ops.mesh.primitive_uv_sphere_add(radius=0.09, location=(0, -0.6, 1.37))
@@ -580,6 +638,11 @@ c.key(16, P(root=(0, 0.05, -0.12), spine=(14, 0, 0), head=(-8, 0, 0),
             L=(0.05, ANKLE_Z, 0), R=(0.05, ANKLE_Z, 0)))
 c.key(20, P(**ready()))
 c.done()
+
+for nm in ("hand", "thumb", "knuckles", "vambrace_out", "vambrace_in", "vambrace_seam", "wrist_cuff"):
+    ob = bpy.data.objects.get("VG_" + nm + ".R")
+    if ob:
+        bpy.data.objects.remove(ob)
 
 # Pulse shot animation (matches frames of the Shoot clip)
 shot.animation_data_create()

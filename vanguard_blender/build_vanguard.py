@@ -1,5 +1,5 @@
 """
-VANGUARD - an original armoured super-hero: procedural Blender model + rig + animations.
+VANGUARD - an original armoured super-hero (AAA-style segmented armour): procedural Blender model + rig + animations.
 
 Run:   python3 build_vanguard.py            (needs `pip install bpy`)
    or: blender -b -P build_vanguard.py
@@ -26,30 +26,42 @@ scene = bpy.context.scene
 scene.render.fps = 24
 
 # ----------------------------------------------------------------------------
-# Materials
+# Materials (PBR)
 # ----------------------------------------------------------------------------
-MAT_DEFS = [
-    # name,        linear rgb,              rough, metal, emission strength
-    ("V_Orange", (0.800, 0.150, 0.015), 0.30, 0.2, 0),
-    ("V_Steel",  (0.090, 0.100, 0.120), 0.30, 0.9, 0),
-    ("V_Suit",   (0.012, 0.016, 0.030), 0.45, 0.0, 0),
-    ("V_Skin",   (0.620, 0.380, 0.250), 0.55, 0.0, 0),
-    ("V_Glow",   (0.050, 0.800, 0.900), 0.30, 0.0, 6.0),
-    ("V_Trim",   (0.420, 0.430, 0.450), 0.30, 0.8, 0),
-]
-MATS = []
-for name, col, rough, metal, em in MAT_DEFS:
+def pbr(name, col, rough, metal, coat=0.0, em=0.0, bump=None):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
-    b = m.node_tree.nodes["Principled BSDF"]
+    nt = m.node_tree
+    b = nt.nodes["Principled BSDF"]
     b.inputs["Base Color"].default_value = (*col, 1)
     b.inputs["Roughness"].default_value = rough
     b.inputs["Metallic"].default_value = metal
+    if coat:
+        b.inputs["Coat Weight"].default_value = coat
+        b.inputs["Coat Roughness"].default_value = 0.06
     if em:
         b.inputs["Emission Color"].default_value = (*col, 1)
         b.inputs["Emission Strength"].default_value = em
-    MATS.append(m)
-MI = {n.split("_")[1].lower(): i for i, (n, *_) in enumerate(MAT_DEFS)}
+    if bump:   # procedural micro detail (hex weave for the under-suit, fine noise for metal)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tex = nt.nodes.new("ShaderNodeTexVoronoi" if bump == "hex" else "ShaderNodeTexNoise")
+        tex.inputs["Scale"].default_value = 160 if bump == "hex" else 400
+        bn = nt.nodes.new("ShaderNodeBump")
+        bn.inputs["Strength"].default_value = 0.35 if bump == "hex" else 0.08
+        nt.links.new(tc.outputs["Object"], tex.inputs["Vector"])
+        nt.links.new(tex.outputs["Distance" if bump == "hex" else "Fac"], bn.inputs["Height"])
+        nt.links.new(bn.outputs["Normal"], b.inputs["Normal"])
+    return m
+
+
+MAT = {
+    "graphite": pbr("V_Graphite", (0.030, 0.034, 0.042), 0.30, 1.0, coat=0.7, bump="noise"),
+    "titanium": pbr("V_Titanium", (0.420, 0.430, 0.450), 0.28, 1.0, bump="noise"),
+    "accent":   pbr("V_Accent",   (0.850, 0.170, 0.015), 0.32, 0.3, coat=0.6),
+    "suit":     pbr("V_Suit",     (0.010, 0.011, 0.014), 0.55, 0.0, bump="hex"),
+    "glow":     pbr("V_Glow",     (0.050, 0.750, 1.000), 0.30, 0.0, em=14.0),
+    "visor":    pbr("V_Visor",    (0.020, 0.300, 0.420), 0.05, 0.0, coat=1.0, em=3.0),
+}
 
 # ----------------------------------------------------------------------------
 # Armature
@@ -92,149 +104,257 @@ for name, parent, h, t in BONE_SPECS:
 bpy.ops.object.mode_set(mode="OBJECT")
 
 # ----------------------------------------------------------------------------
-# Geometry helpers (bmesh primitives, merged per bone -> one skinned mesh per bone)
+# Geometry: everything is a "loft" - a smooth surface swept along an axis with a
+# profile table (radius x/y + centre offset per station, super-ellipse section).
+# Armour = partial lofts lifted off the body (gaps between plates = panel lines),
+# given real thickness (Solidify), crisp edges (Bevel) and smoothing (Subsurf).
 # ----------------------------------------------------------------------------
-BONE_BM = {n: bmesh.new() for n in BONES}
+X, Y, Z = Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))
+BONE_SEG = {n: (Vector(h), Vector(t)) for n, _, h, t in BONE_SPECS}
 
 
-def _finish(bm, mat_idx, loc, rot, bevel):
-    if bevel:
-        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel, segments=3, profile=0.5, affect="EDGES")
-    for v in bm.verts:
-        v.co = rot @ v.co + loc
+def sample(table, k):
+    rows = [tuple(r) + (0.0,) * (5 - len(r)) for r in table]
+    if rows[0][0] > rows[-1][0]:
+        rows = rows[::-1]
+    keys = [r[0] for r in rows]
+    if k <= keys[0]:
+        return rows[0][1:]
+    if k >= keys[-1]:
+        return rows[-1][1:]
+    i = max(j for j in range(len(keys) - 1) if keys[j] <= k)
+    u = (k - keys[i]) / (keys[i + 1] - keys[i])
+    p0, p1, p2, p3 = (rows[max(i - 1, 0)][1:], rows[i][1:], rows[i + 1][1:], rows[min(i + 2, len(rows) - 1)][1:])
+    return tuple(0.5 * (2 * b + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u * u + (-a + 3 * b - 3 * c + d) * u ** 3)
+                 for a, b, c, d in zip(p0, p1, p2, p3))
+
+
+def vert(x=0.0, y=0.0):
+    return lambda k: Vector((x, y, k))
+
+
+def _se(v, n):
+    return math.copysign(abs(v) ** (2.0 / n), v)
+
+
+def _seg_dist(p, a, b):
+    ab = b - a
+    t = max(0.0, min(1.0, (p - a).dot(ab) / ab.length_squared))
+    return (p - (a + ab * t)).length
+
+
+def _weights(ob, verts, bones, blend):
+    groups = {b: ob.vertex_groups.new(name=b) for b in bones}
+    if not blend:
+        groups[bones[0]].add(list(range(len(verts))), 1.0, "REPLACE")
+        return
+    for i, p in enumerate(verts):
+        ws = sorted(((1.0 / (_seg_dist(p, *BONE_SEG[b]) + 0.01) ** 6, b) for b in bones), reverse=True)[:2]
+        tot = sum(w for w, _ in ws)
+        for w, b in ws:
+            groups[b].add([i], w / tot, "REPLACE")
+
+
+def _object(name, verts, faces, mat, bones, blend, thick, subsurf=1):
+    bm = bmesh.new()
+    bv = [bm.verts.new(v) for v in verts]
+    for f in faces:
+        try:
+            bm.faces.new([bv[i] for i in f])
+        except ValueError:
+            pass
+    bm.normal_update()
+    # make normals point away from the shape's centre
+    c = sum(verts, Vector()) / len(verts)
+    score = sum((f.calc_center_median() - c).dot(f.normal) for f in bm.faces)
+    if score < 0:
+        bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
     for f in bm.faces:
         f.smooth = True
-        f.material_index = mat_idx
-    for e in bm.edges:
-        if e.is_manifold:
-            e.smooth = e.calc_face_angle(0.0) < rad(45)
-
-
-def _merge(bone, tmp):
-    me = bpy.data.meshes.new("tmp")
-    tmp.to_mesh(me)
-    tmp.free()
-    BONE_BM[bone].from_mesh(me)
-    bpy.data.meshes.remove(me)
-
-
-def shape(bone, kind, loc, size, mat, bevel=0.0, rot=(0, 0, 0)):
-    """kind: sphere | box.  size = per-axis radius/half-extent."""
-    bm = bmesh.new()
-    if kind == "sphere":
-        bmesh.ops.create_uvsphere(bm, u_segments=40, v_segments=20, radius=1.0)
-    else:
-        bmesh.ops.create_cube(bm, size=2.0)
-    for v in bm.verts:
-        v.co = Vector((v.co.x * size[0], v.co.y * size[1], v.co.z * size[2]))
-    _finish(bm, MI[mat], Vector(loc), Euler(rot).to_matrix(), bevel)
-    _merge(bone, bm)
-
-
-def limb(bone, p1, p2, r1, r2, mat, seg=40):
-    """Cylinder / tapered cylinder from p1 (radius r1) to p2 (radius r2). seg=8 gives an octagonal prism."""
-    p1, p2 = Vector(p1), Vector(p2)
-    d = p2 - p1
-    bm = bmesh.new()
-    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=seg,
-                          radius1=r1, radius2=r2, depth=d.length)
-    rot = Vector((0, 0, 1)).rotation_difference(d.normalized()).to_matrix()
-    _finish(bm, MI[mat], (p1 + p2) / 2, rot, 0)
-    _merge(bone, bm)
-
-
-# ----------------------------------------------------------------------------
-# The character: VANGUARD - tall armoured hero (charcoal / orange / cyan glow)
-# ----------------------------------------------------------------------------
-# ---- head: strong jaw, cowl-helmet with visor slit
-shape("head", "sphere", (0, -0.005, 1.70), (0.105, 0.12, 0.14), "skin")
-shape("head", "box", (0, -0.035, 1.625), (0.088, 0.09, 0.065), "skin", bevel=0.035)          # jaw / chin
-shape("head", "box", (0, -0.115, 1.675), (0.014, 0.018, 0.03), "skin", bevel=0.008)          # nose
-shape("head", "sphere", (0, 0.012, 1.775), (0.128, 0.14, 0.125), "steel")                    # helmet shell
-shape("head", "box", (0, -0.105, 1.755), (0.10, 0.032, 0.042), "suit", bevel=0.016)          # visor band
-shape("head", "box", (0, -0.134, 1.757), (0.085, 0.008, 0.012), "glow", bevel=0.004)         # eye slit
-shape("head", "box", (0, 0.03, 1.905), (0.014, 0.13, 0.04), "orange", bevel=0.012)           # fin
-for s in (1, -1):
-    shape("head", "box", (s * 0.128, 0.0, 1.72), (0.02, 0.055, 0.065), "orange", bevel=0.012)  # cheek guards
-    shape("head", "box", (s * 0.075, -0.1, 1.64), (0.012, 0.02, 0.045), "steel", bevel=0.006)
-limb("neck", (0, 0, 1.44), (0, 0, 1.62), 0.062, 0.058, "skin")
-
-# ---- torso: V-taper (wide chest, narrow waist) + belt + hip armour
-shape("spine", "box", (0, 0, 1.31), (0.285, 0.15, 0.165), "suit", bevel=0.075)               # chest
-shape("spine", "box", (0, 0, 1.13), (0.185, 0.115, 0.085), "suit", bevel=0.04)               # waist
-for s in (1, -1):
-    shape("spine", "box", (s * 0.125, -0.115, 1.335), (0.125, 0.04, 0.10), "steel", bevel=0.03)   # pec plates
-    shape("spine", "sphere", (s * 0.18, 0.0, 1.455), (0.10, 0.09, 0.05), "suit")                  # traps
-    shape("spine", "box", (s * 0.075, -0.115, 1.17), (0.05, 0.02, 0.035), "steel", bevel=0.01)    # ab plates
-shape("spine", "sphere", (0, -0.155, 1.315), (0.065, 0.02, 0.065), "orange")
-shape("spine", "sphere", (0, -0.168, 1.315), (0.04, 0.014, 0.04), "glow")                         # chest core
-shape("hips", "box", (0, 0, 1.04), (0.20, 0.125, 0.036), "orange", bevel=0.016)                   # belt
-shape("hips", "box", (0, -0.125, 1.04), (0.05, 0.014, 0.03), "trim", bevel=0.008)                 # buckle
-shape("hips", "box", (0, 0, 0.945), (0.19, 0.12, 0.085), "suit", bevel=0.045)
-
-# ---- arms
-for suf, s in ((".L", 1), (".R", -1)):
-    x = s * 0.34
-    ua, fa = "upper_arm" + suf, "forearm" + suf
-    shape(ua, "sphere", (x, 0, 1.43), (0.125, 0.12, 0.10), "orange")                          # pauldron
-    shape(ua, "sphere", (x, 0, 1.38), (0.115, 0.11, 0.07), "steel")
-    shape(ua, "sphere", (x, -0.01, 1.27), (0.092, 0.09, 0.13), "suit")                        # biceps/triceps
-    limb(ua, (x, 0, 1.30), (x, 0, 1.12), 0.082, 0.07, "suit")
-    shape(fa, "sphere", (x, 0, 1.12), (0.07, 0.07, 0.07), "steel")                            # elbow
-    shape(fa, "sphere", (x, -0.005, 1.03), (0.082, 0.08, 0.10), "suit")                       # forearm bulk
-    if suf == ".L":
-        limb(fa, (x, 0, 1.10), (x, 0, 0.86), 0.075, 0.058, "suit")
-        limb(fa, (x, 0, 1.04), (x, 0, 0.88), 0.090, 0.072, "steel")                          # bracer
-        limb(fa, (x, 0, 0.99), (x, 0, 0.97), 0.094, 0.094, "orange")
-        shape(fa, "box", (x, -0.01, 0.80), (0.052, 0.068, 0.07), "suit", bevel=0.028)          # fist
-        shape(fa, "box", (x, -0.07, 0.83), (0.04, 0.02, 0.03), "suit", bevel=0.01)             # thumb
-    else:   # pulse gauntlet (octagonal)
-        limb(fa, (x, 0, 1.10), (x, 0, 0.78), 0.095, 0.112, "steel", seg=8)
-        for z, m in ((1.03, "orange"), (0.93, "glow"), (0.84, "orange")):
-            limb(fa, (x, 0, z + 0.014), (x, 0, z - 0.014), 0.118, 0.118, m, seg=8)
-        limb(fa, (x, 0, 0.80), (x, 0, 0.72), 0.070, 0.070, "suit", seg=8)
-        limb(fa, (x, 0, 0.725), (x, 0, 0.717), 0.045, 0.045, "glow", seg=8)
-
-# ---- legs
-for suf, s in ((".L", 1), (".R", -1)):
-    x = s * 0.11
-    th, sh, ft = "thigh" + suf, "shin" + suf, "foot" + suf
-    limb(th, (x, 0, 0.95), (x, 0, 0.51), 0.108, 0.078, "suit")
-    shape(th, "sphere", (x + s * 0.01, -0.02, 0.79), (0.108, 0.105, 0.19), "suit")            # quads
-    shape(th, "box", (x, -0.095, 0.80), (0.062, 0.02, 0.15), "steel", bevel=0.02)            # thigh plate
-    shape(sh, "sphere", (x, 0, 0.49), (0.082, 0.082, 0.082), "steel")                         # knee
-    shape(sh, "sphere", (x, -0.065, 0.49), (0.068, 0.04, 0.072), "orange")                    # knee pad
-    shape(sh, "sphere", (x, 0.015, 0.34), (0.078, 0.085, 0.14), "suit")                       # calf
-    limb(sh, (x, 0, 0.47), (x, 0, 0.12), 0.07, 0.058, "suit")
-    limb(sh, (x, 0, 0.44), (x, 0, 0.18), 0.082, 0.068, "steel")                               # greave
-    limb(sh, (x, 0, 0.40), (x, 0, 0.385), 0.087, 0.087, "orange")
-    shape(ft, "box", (x, -0.075, 0.07), (0.068, 0.15, 0.058), "steel", bevel=0.032)           # boot
-    shape(ft, "box", (x, -0.07, 0.015), (0.072, 0.155, 0.018), "suit", bevel=0.01)            # sole
-    limb(ft, (x, 0, 0.165), (x, 0, 0.13), 0.078, 0.078, "orange")                             # boot cuff
-
-# ---- build skinned mesh objects (rigid skin: 1 vertex group per bone)
-for bone, bm in BONE_BM.items():
-    if not bm.verts:
-        bm.free()
-        continue
-    me = bpy.data.meshes.new("VG_" + bone)
+    me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
-    for m in MATS:
-        me.materials.append(m)
-    ob = bpy.data.objects.new("VG_" + bone, me)
+    me.materials.append(MAT[mat])
+    ob = bpy.data.objects.new(name, me)
     scene.collection.objects.link(ob)
-    vg = ob.vertex_groups.new(name=bone)
-    vg.add(list(range(len(me.vertices))), 1.0, "REPLACE")
-    mod = ob.modifiers.new("Armature", "ARMATURE")
-    mod.object = arm
     ob.parent = arm
+    _weights(ob, verts, bones, blend)
+    if thick:
+        s = ob.modifiers.new("Solidify", "SOLIDIFY")
+        s.thickness, s.offset, s.use_even_offset = thick, -1.0, True
+        bv_ = ob.modifiers.new("Bevel", "BEVEL")
+        bv_.width, bv_.segments, bv_.limit_method, bv_.angle_limit = 0.0022, 2, "ANGLE", rad(35)
+        bv_.harden_normals = False
+    if subsurf:
+        ss = ob.modifiers.new("Subsurf", "SUBSURF")
+        ss.levels, ss.render_levels = subsurf, subsurf
+    a = ob.modifiers.new("Armature", "ARMATURE")
+    a.object = arm
+    return ob
+
+
+def loft(name, bone, table, k0, k1, axis=vert(), th=None, off=0.0, n=2.6, mat="graphite",
+         thick=0.0, blend=None, U=X, V=Y, mirror=False, nk=None, subsurf=1):
+    """bone: rigid bone name, or None with blend=[bones] for smooth skin weights.
+    th: (a, b) degrees for a partial shell (-90 = front, 0 = outer/+X side), None = closed tube."""
+    nk = nk or max(6, int(abs(k1 - k0) / 0.011) + 1)
+    closed = th is None
+    if closed:
+        nth = 56
+        angs = [-math.pi + 2 * math.pi * j / nth for j in range(nth)]
+    else:
+        a, b = rad(th[0]), rad(th[1])
+        nth = max(5, int(64 * (b - a) / (2 * math.pi)) + 1)
+        angs = [a + (b - a) * j / (nth - 1) for j in range(nth)]
+    verts = []
+    for i in range(nk):
+        k = k0 + (k1 - k0) * i / (nk - 1)
+        rx, ry, cx, cy = sample(table, k)
+        rx, ry = max(rx + off, 0.0005), max(ry + off, 0.0005)
+        C = axis(k)
+        for t in angs:
+            verts.append(C + (cx + rx * _se(math.cos(t), n)) * U + (cy + ry * _se(math.sin(t), n)) * V)
+    m = len(angs)
+    faces = []
+    for i in range(nk - 1):
+        for j in range(m if closed else m - 1):
+            j2 = (j + 1) % m
+            faces.append((i * m + j, i * m + j2, (i + 1) * m + j2, (i + 1) * m + j))
+    out = []
+    for side in ((".L", 1), (".R", -1)) if mirror else (("", 1),):
+        suf, s = side
+        vs = [Vector((v.x * s, v.y, v.z)) for v in verts]
+        if blend:
+            bones = [b + suf if b.endswith("_") else b for b in blend]
+            bones = [b.rstrip("_") + suf if b.endswith("_") else b for b in blend]
+        else:
+            bones = [bone + suf if bone.endswith("_") else bone]
+        bones = [b.replace("_" + suf, suf) for b in bones]
+        out.append(_object("VG_" + name + suf, vs, faces, mat, bones, bool(blend), thick, subsurf))
+    return out
+
+
+def sym(name, bone, table, k0, k1, **kw):
+    """Left-side piece mirrored to the right. Use 'bone_' (trailing underscore) for sided bones."""
+    return loft(name, bone, table, k0, k1, mirror=True, **kw)
+
+
+def box(name, bone, loc, size, mat, bevel=0.006, mirror=False):
+    for suf, s in ((".L", 1), (".R", -1)) if mirror else (("", 1),):
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=2.0)
+        for v in bm.verts:
+            v.co = Vector((v.co.x * size[0], v.co.y * size[1], v.co.z * size[2]))
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel, segments=3, profile=0.5, affect="EDGES")
+        for v in bm.verts:
+            v.co += Vector((loc[0] * s, loc[1], loc[2]))
+        verts = [v.co.copy() for v in bm.verts]
+        faces = [[v.index for v in f.verts] for f in bm.faces]
+        bm.free()
+        b = bone.replace("_", suf) if bone.endswith("_") else bone
+        _object("VG_" + name + suf, verts, faces, mat, [b], False, 0, subsurf=0)
+
+
+# ----------------------------------------------------------------------------
+# Profiles (stations keyed by world Z; rows = (z, rx, ry, cx, cy))
+# ----------------------------------------------------------------------------
+TORSO = [(0.88, .140, .100), (0.95, .160, .115), (1.03, .158, .112), (1.10, .135, .100), (1.18, .165, .115),
+         (1.27, .212, .132, 0, -.008), (1.35, .240, .145, 0, -.014), (1.42, .228, .128), (1.48, .160, .100, 0, .005),
+         (1.52, .080, .070, 0, .005)]
+NECK = [(1.42, .066, .066), (1.52, .060, .060), (1.63, .056, .058)]
+HEAD = [(1.553, .055, .068, 0, -.008), (1.60, .085, .108, 0, -.022), (1.66, .104, .124, 0, -.014),
+        (1.72, .112, .132), (1.79, .110, .132, 0, .008), (1.86, .095, .118, 0, .012), (1.91, .070, .080, 0, .010),
+        (1.945, .010, .012, 0, .010)]
+ARM = [(1.49, .050, .050), (1.46, .075, .072), (1.40, .085, .080), (1.30, .078, .073, 0, -.006),
+       (1.22, .068, .064, 0, -.004), (1.13, .052, .050), (1.05, .060, .056, 0, .004), (0.95, .052, .048),
+       (0.86, .037, .034)]
+PAULDRON = [(1.525, .010, .010, .012), (1.50, .080, .075, .012), (1.455, .112, .104, .014), (1.39, .114, .104, .012),
+            (1.35, .104, .096, .008)]
+HAND = [(0.85, .028, .036), (0.82, .032, .048), (0.78, .036, .056, 0, -.004), (0.745, .036, .054, 0, -.004),
+        (0.72, .028, .042), (0.703, .008, .012)]
+LEG = [(1.00, .090, .095), (0.97, .100, .105), (0.88, .110, .108, 0, -.008), (0.75, .097, .094, 0, -.004),
+       (0.62, .080, .080), (0.52, .066, .068), (0.45, .066, .070, 0, .004), (0.36, .068, .078, 0, .012),
+       (0.25, .055, .060, 0, .006), (0.15, .045, .048), (0.10, .043, .045)]
+BOOT = [(0.078, .020, .020, 0, .070), (0.06, .046, .052, 0, .072), (0.03, .056, .066, 0, .074),
+        (-0.04, .057, .056, 0, .060), (-0.12, .053, .041, 0, .046), (-0.19, .046, .031, 0, .036),
+        (-0.215, .012, .010, 0, .030)]
+A, LG = vert(0.34), vert(0.11)
+
+# ---- under-suit (smooth skinned) -------------------------------------------
+loft("suit_torso", None, TORSO, 0.88, 1.52, mat="suit", blend=["hips", "spine", "neck"])
+loft("suit_neck", None, NECK, 1.42, 1.63, mat="suit", n=2.0, blend=["spine", "neck", "head"])
+loft("head_core", "head", HEAD, 1.553, 1.945, mat="suit", n=2.7, off=-0.004)
+sym("suit_arm", None, ARM, 1.49, 0.85, axis=A, n=2.2, mat="suit", blend=["spine", "upper_arm_", "forearm_"])
+sym("suit_leg", None, LEG, 1.00, 0.10, axis=LG, n=2.2, mat="suit", blend=["hips", "thigh_", "shin_", "foot_"])
+
+P = dict(thick=0.010)
+# ---- helmet -------------------------------------------------------------------
+loft("helm_crown", "head", HEAD, 1.787, 1.945, n=2.7, off=0.010, **P)
+loft("helm_face", "head", HEAD, 1.575, 1.716, th=(-150, -30), n=2.7, off=0.012, **P)
+loft("helm_visor", "head", HEAD, 1.724, 1.778, th=(-158, -22), n=2.7, off=0.013, mat="visor", thick=0.006)
+loft("helm_back", "head", HEAD, 1.57, 1.782, th=(32, 148), n=2.7, off=0.010, **P)
+sym("helm_cheek", "head", HEAD, 1.585, 1.78, th=(-24, 26), n=2.7, off=0.011, mat="titanium", thick=0.010)
+loft("helm_chin", "head", HEAD, 1.56, 1.60, th=(-120, -60), n=2.7, off=0.022, mat="titanium", thick=0.010)
+box("helm_crest", "head", (0, 0.0, 1.928), (0.0065, 0.10, 0.016), "accent", bevel=0.005)
+
+# ---- torso armour -------------------------------------------------------------
+loft("gorget", "spine", TORSO, 1.445, 1.505, off=0.012, mat="titanium", thick=0.010)
+sym("chest", "spine", TORSO, 1.25, 1.438, th=(-86, -8), off=0.018, **P)
+loft("chest_seam", "spine", TORSO, 1.26, 1.42, th=(-94, -86), off=0.008, mat="glow", thick=0.004)
+loft("chest_under", "spine", TORSO, 1.234, 1.243, th=(-150, -30), off=0.010, mat="glow", thick=0.004)
+loft("back", "spine", TORSO, 1.20, 1.44, th=(16, 164), off=0.017, **P)
+loft("spine_ridge", "spine", TORSO, 1.18, 1.43, th=(84, 96), off=0.026, mat="titanium", thick=0.010)
+sym("side_rib", "spine", TORSO, 1.17, 1.34, th=(-4, 12), off=0.012, mat="titanium", thick=0.008)
+for i, (z0, z1) in enumerate(((1.168, 1.226), (1.103, 1.158), (1.038, 1.092))):
+    sym(f"abs{i}", "spine" if i < 2 else "hips", TORSO, z0, z1, th=(-87, -34), off=0.012, **P)
+loft("belt", "hips", TORSO, 0.986, 1.030, off=0.014, mat="titanium", thick=0.010)
+box("buckle", "hips", (0, -0.131, 1.008), (0.028, 0.006, 0.014), "glow", bevel=0.004)
+loft("codpiece", "hips", TORSO, 0.90, 0.978, th=(-122, -58), off=0.012, **P)
+loft("seat", "hips", TORSO, 0.90, 0.98, th=(32, 148), off=0.012, **P)
+sym("tasset", "hips", TORSO, 0.865, 0.98, th=(-38, 38), off=0.030, mat="graphite", thick=0.010)
+
+# ---- arms -----------------------------------------------------------------------
+sym("pauldron", "upper_arm_", PAULDRON, 1.525, 1.36, axis=A, th=(-150, 150), n=2.3, **P)
+sym("pauldron_lame", "upper_arm_", PAULDRON, 1.352, 1.322, axis=A, th=(-140, 140), off=-0.004, n=2.3,
+    mat="accent", thick=0.008)
+sym("bicep", "upper_arm_", ARM, 1.252, 1.150, axis=A, th=(-160, -24), off=0.012, n=2.2, **P)
+sym("tricep", "upper_arm_", ARM, 1.26, 1.15, axis=A, th=(22, 158), off=0.012, n=2.2, **P)
+sym("elbow", "forearm_", ARM, 1.165, 1.075, axis=A, th=(38, 142), off=0.022, n=2.2, mat="titanium", thick=0.010)
+sym("vambrace_out", "forearm_", ARM, 1.07, 0.875, axis=A, th=(-82, 82), off=0.012, n=2.4, **P)
+sym("vambrace_in", "forearm_", ARM, 1.07, 0.875, axis=A, th=(98, 262), off=0.012, n=2.4, **P)
+sym("vambrace_seam", "forearm_", ARM, 1.05, 0.89, axis=A, th=(-94, -86), off=0.006, mat="glow", thick=0.004)
+sym("wrist_cuff", "forearm_", ARM, 0.875, 0.848, axis=A, off=0.010, mat="titanium", thick=0.008)
+sym("hand", "forearm_", HAND, 0.85, 0.703, axis=vert(0.34, -0.005), n=3.5)
+sym("knuckles", "forearm_", HAND, 0.79, 0.735, axis=vert(0.34, -0.005), th=(-62, 62), off=0.006, n=3.5,
+    mat="titanium", thick=0.006)
+sym("thumb", "forearm_", [(0.835, .015, .015), (0.79, .017, .017), (0.765, .013, .013), (0.752, .003, .003)],
+    0.835, 0.752, axis=vert(0.328, -0.05), n=2.0)
+# right-wrist pulse emitter
+loft("emitter", "forearm.R", [(1.025, .004, .004), (1.012, .024, .024), (0.885, .027, .027), (0.872, .027, .027)],
+     1.025, 0.872, axis=vert(-0.414, 0.0), n=2.0, mat="titanium")
+loft("emitter_glow", "forearm.R", [(0.876, .020, .020), (0.866, .020, .020), (0.862, .003, .003)],
+     0.876, 0.862, axis=vert(-0.414, 0.0), n=2.0, mat="glow")
+
+# ---- legs -------------------------------------------------------------------------
+sym("thigh_front", "thigh_", LEG, 0.90, 0.60, axis=LG, th=(-152, -32), off=0.014, n=2.2, **P)
+sym("thigh_out", "thigh_", LEG, 0.92, 0.66, axis=LG, th=(-22, 42), off=0.013, n=2.2, mat="titanium", thick=0.010)
+sym("thigh_back", "thigh_", LEG, 0.88, 0.62, axis=LG, th=(56, 160), off=0.013, n=2.2, **P)
+sym("knee", "shin_", LEG, 0.565, 0.44, axis=LG, th=(-142, -38), off=0.024, n=2.2, mat="titanium", thick=0.010)
+sym("greave_a", "shin_", LEG, 0.43, 0.165, axis=LG, th=(-152, -94), off=0.014, n=2.2, **P)
+sym("greave_b", "shin_", LEG, 0.43, 0.165, axis=LG, th=(-86, -28), off=0.014, n=2.2, **P)
+sym("greave_seam", "shin_", LEG, 0.41, 0.19, axis=LG, th=(-95, -85), off=0.006, mat="glow", thick=0.004)
+sym("calf", "shin_", LEG, 0.42, 0.18, axis=LG, th=(28, 152), off=0.013, n=2.2, **P)
+sym("ankle", "shin_", LEG, 0.172, 0.12, axis=LG, off=0.012, mat="titanium", thick=0.010)
+sym("boot", "foot_", BOOT, 0.078, -0.215, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z, n=3.4)
+sym("boot_toe", "foot_", BOOT, -0.06, -0.205, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z,
+    th=(20, 160), off=0.006, n=3.4, mat="titanium", thick=0.006)
+box("sole", "foot_", (0.11, -0.075, 0.012), (0.056, 0.142, 0.012), "suit", bevel=0.006, mirror=True)
 
 # Pulse shot (own little animation, used in the Shoot clip)
 bpy.ops.mesh.primitive_uv_sphere_add(radius=0.09, location=(0, -0.6, 1.37))
 shot = bpy.context.active_object
 shot.name = "VG_PulseShot"
-shot.data.materials.append(MATS[MI["glow"]])
+shot.data.materials.append(MAT["glow"])
 bpy.ops.object.shade_smooth()
 shot.scale = (0, 0, 0)
 

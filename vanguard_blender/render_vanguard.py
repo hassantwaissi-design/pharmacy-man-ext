@@ -19,16 +19,22 @@ shot = bpy.data.objects["VG_PulseShot"]
 # ---- studio -----------------------------------------------------------------
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
-scene.cycles.samples = 24 if QUICK else 40
+scene.cycles.samples = 32 if QUICK else 96
 scene.cycles.use_denoising = True
-scene.view_settings.view_transform = "Standard"
+scene.view_settings.view_transform = "AgX"
+for look in ("AgX - Medium High Contrast", "Medium High Contrast"):
+    try:
+        scene.view_settings.look = look
+        break
+    except Exception:
+        pass
 scene.render.image_settings.file_format = "PNG"
 
 world = bpy.data.worlds.new("W")
 world.use_nodes = True
 bg = world.node_tree.nodes["Background"]
-bg.inputs[0].default_value = (0.55, 0.62, 0.78, 1)
-bg.inputs[1].default_value = 0.9
+bg.inputs[0].default_value = (0.010, 0.012, 0.018, 1)
+bg.inputs[1].default_value = 1.0
 scene.world = world
 
 bpy.ops.mesh.primitive_circle_add(radius=6, fill_type="NGON", location=(0, 0, 0))
@@ -36,7 +42,7 @@ floor = bpy.context.active_object
 fm = bpy.data.materials.new("Floor")
 fm.use_nodes = True
 fb = fm.node_tree.nodes["Principled BSDF"]
-fb.inputs["Base Color"].default_value = (0.55, 0.62, 0.78, 1)
+fb.inputs["Base Color"].default_value = (0.010, 0.012, 0.018, 1)
 fb.inputs["Roughness"].default_value = 0.6
 floor.data.materials.append(fm)
 
@@ -53,9 +59,21 @@ def area(loc, energy, size, color=(1, 1, 1)):
 
 bpy.ops.object.empty_add(location=(0, 0, 0.95))
 target = bpy.context.active_object
-area((-3.5, -4.5, 4.5), 700, 4, (1.0, 0.97, 0.92))
-area((4.5, -3.0, 2.0), 250, 4, (0.8, 0.88, 1.0))
-area((0.5, 4.5, 3.5), 450, 3, (0.9, 0.95, 1.0))
+area((-3.0, -4.0, 4.2), 900, 3.5, (1.0, 0.96, 0.90))     # key
+area((3.5, -3.5, 1.4), 120, 4.0, (0.75, 0.85, 1.0))      # fill
+area((-3.0, 3.5, 2.6), 1300, 1.2, (0.35, 0.75, 1.0))     # cyan rim
+area((3.2, 3.0, 2.4), 1000, 1.2, (1.0, 0.55, 0.25))      # warm rim
+area((0, 0.5, 5.5), 250, 2.0, (0.9, 0.95, 1.0))          # top
+bpy.ops.object.light_add(type="POINT", location=(0, 3.0, 1.6))
+bpy.context.active_object.data.energy = 220
+bpy.context.active_object.data.color = (0.35, 0.55, 0.9)   # backdrop glow
+# dark curved backdrop
+bpy.ops.mesh.primitive_plane_add(size=1, location=(0, 0, 0))
+bd = bpy.context.active_object
+bd.scale = (14, 1, 1)
+bpy.ops.object.transform_apply(scale=True)
+bd.location = (0, 4.0, 0)
+bd.data.materials.append(fm)
 
 bpy.ops.object.camera_add()
 cam = bpy.context.active_object
@@ -127,6 +145,18 @@ def sheet(paths, cols, title=None, cell_labels=None):
         S.paste(im, ((i % cols) * w, top + (i // cols) * h))
     return S
 
+
+# ---- 0. hero shot ------------------------------------------------------------------
+pose_action("Victory")
+shot.hide_render = True
+set_cam(28, dist=4.3, h=0.45, z_target=1.0)
+cam.data.lens = 55
+render(f"{OUT}/vanguard_hero.png", 1000, 1300, 60)
+pose_action("Idle")
+set_cam(-35, dist=3.9, h=0.6, z_target=0.98)
+render(f"{OUT}/vanguard_hero2.png", 1000, 1300, 1)
+cam.data.lens = 85
+print("hero done")
 
 # ---- 1. turnaround (rest pose) ---------------------------------------------------
 rest_pose()

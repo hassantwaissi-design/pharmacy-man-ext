@@ -72,13 +72,13 @@ def pbr(name, col, rough, metal, coat=0.0, em=0.0, bump=None, wear=False):
 
 
 MAT = {
-    "graphite": pbr("V_Graphite", (0.030, 0.034, 0.042), 0.30, 1.0, coat=0.5, bump="noise", wear=True),
-    "titanium": pbr("V_Titanium", (0.420, 0.430, 0.450), 0.28, 1.0, bump="noise"),
-    "accent":   pbr("V_Accent",   (0.850, 0.170, 0.015), 0.32, 0.3, coat=0.6, wear=True),
+    "graphite": pbr("V_Graphite", (0.012, 0.013, 0.016), 0.22, 0.9, coat=1.0, bump="noise", wear=True),
+    "titanium": pbr("V_Titanium", (0.300, 0.310, 0.330), 0.30, 1.0, bump="noise", wear=True),
+    "accent":   pbr("V_Accent",   (0.780, 0.230, 0.050), 0.28, 0.8, coat=0.6, wear=True),
     "vent":     pbr("V_Vent",     (1.000, 0.420, 0.060), 0.30, 0.0, em=10.0),
     "suit":     pbr("V_Suit",     (0.010, 0.011, 0.014), 0.55, 0.0, bump="hex"),
     "glow":     pbr("V_Glow",     (0.050, 0.750, 1.000), 0.30, 0.0, em=14.0),
-    "visor":    pbr("V_Visor",    (0.020, 0.300, 0.420), 0.05, 0.0, coat=1.0, em=3.0),
+    "visor":    pbr("V_Visor",    (0.150, 0.750, 1.000), 0.05, 0.0, coat=1.0, em=7.0),
 }
 
 # ----------------------------------------------------------------------------
@@ -252,6 +252,12 @@ def loft(name, bone, table, k0, k1, axis=vert(), th=None, off=0.0, n=2.6, mat="g
     return out
 
 
+def surf(table, k, th, off, axis=vert(), n=2.6, U=X, V=Y):
+    rx, ry, cx, cy = sample(table, k)
+    t = rad(th)
+    return axis(k) + (cx + (rx + off) * _se(math.cos(t), n)) * U + (cy + (ry + off) * _se(math.sin(t), n)) * V
+
+
 def sym(name, bone, table, k0, k1, **kw):
     """Left-side piece mirrored to the right. Use 'bone_' (trailing underscore) for sided bones."""
     return loft(name, bone, table, k0, k1, mirror=True, **kw)
@@ -269,8 +275,21 @@ def box(name, bone, loc, size, mat, bevel=0.006, mirror=False):
         verts = [v.co.copy() for v in bm.verts]
         faces = [[v.index for v in f.verts] for f in bm.faces]
         bm.free()
-        b = bone.replace("_", suf) if bone.endswith("_") else bone
+        b = bone[:-1] + suf if bone.endswith("_") else bone
         _object("VG_" + name + suf, verts, faces, mat, [b], False, 0, subsurf=0)
+
+
+def rivet(name, bone, table, k, th, off, r=0.0075, mat="titanium", mirror=False, **kw):
+    p = surf(table, k, th, off, **kw)
+    box(name, bone, (p.x, p.y, p.z), (r, r, r * 0.8), mat, bevel=r * 0.75, mirror=mirror)
+
+
+def disc(name, bone, x0, x1, y, z, r, mat="titanium"):
+    """Mirrored round cap facing sideways (+X on the left)."""
+    sym(name, bone, [(x0, r, r), (x1, r, r), (x1 + 0.004, r * 0.6, r * 0.6), (x1 + 0.007, 0.002, 0.002)],
+        x0, x1 + 0.007, axis=lambda k: Vector((k, y, z)), U=Y, V=Z, n=2.0, mat=mat)
+    sym(name + "_ring", bone, [(x1 - 0.002, r * 0.72, r * 0.72), (x1 + 0.003, r * 0.72, r * 0.72)],
+        x1 - 0.002, x1 + 0.003, axis=lambda k: Vector((k, y, z)), U=Y, V=Z, n=2.0, mat="graphite")
 
 
 # ----------------------------------------------------------------------------
@@ -309,14 +328,29 @@ P = dict(thick=0.010)
 # ---- helmet -------------------------------------------------------------------
 loft("helm_crown", "head", HEAD, 1.787, 1.945, n=2.7, off=0.010, **P)
 loft("helm_face", "head", HEAD, 1.575, 1.716, th=(-150, -30), n=2.7, off=0.012, **P)
-loft("helm_visor", "head", HEAD, 1.724, 1.778, th=(-158, -22), n=2.7, off=0.013, mat="visor", thick=0.006)
+loft("helm_visor", "head", HEAD, 1.716, 1.784, th=(-158, -22), n=2.7, off=0.013, mat="visor", thick=0.006)
 loft("helm_back", "head", HEAD, 1.57, 1.782, th=(32, 148), n=2.7, off=0.010, **P)
 sym("helm_cheek", "head", HEAD, 1.585, 1.78, th=(-24, 26), n=2.7, off=0.011, mat="titanium", thick=0.010)
 loft("helm_chin", "head", HEAD, 1.56, 1.60, th=(-120, -60), n=2.7, off=0.022, mat="titanium", thick=0.010)
-box("helm_crest", "head", (0, 0.0, 1.928), (0.0065, 0.10, 0.016), "accent", bevel=0.005)
+box("helm_crest", "head", (0, 0.0, 1.925), (0.018, 0.12, 0.024), "graphite", bevel=0.008)
+box("helm_crest_tip", "head", (0, -0.112, 1.885), (0.014, 0.014, 0.03), "titanium", bevel=0.005)
+disc("helm_ear", "head", 0.112, 0.138, 0.005, 1.70, 0.05)
+for i in range(4):
+    box(f"helm_cheekvent{i}", "head", (0.088, -0.098 + i * 0.004, 1.645 - i * 0.012), (0.022, 0.005, 0.0035),
+        "titanium", bevel=0.0015, mirror=True)
+box("helm_chinvent", "head", (0, -0.128, 1.592), (0.03, 0.008, 0.012), "titanium", bevel=0.004)
+for i in range(3):
+    box(f"helm_chinslat{i}", "head", (0, -0.137, 1.584 + i * 0.008), (0.022, 0.003, 0.0018), "graphite", bevel=0.001)
 
 # ---- torso armour -------------------------------------------------------------
 loft("gorget", "spine", TORSO, 1.445, 1.505, off=0.012, mat="titanium", thick=0.010)
+for i, z in enumerate((1.512, 1.532)):
+    loft(f"neck_rib{i}", "neck", NECK, z, z + 0.010, n=2.0, off=0.007, mat="titanium", thick=0.004)
+for i in range(3):
+    p = surf(TORSO, 1.418 - i * 0.013, -64, 0.022)
+    box(f"chest_vent{i}", "spine", (p.x, p.y, p.z), (0.028, 0.004, 0.0032), "titanium", bevel=0.0014, mirror=True)
+for i, (z, th) in enumerate(((1.30, -16), (1.42, -18), (1.33, -80))):
+    rivet(f"chest_rivet{i}", "spine", TORSO, z, th, 0.026, r=0.006, mirror=True)
 sym("chest", "spine", TORSO, 1.25, 1.438, th=(-86, -8), off=0.018, **P)
 loft("chest_seam", "spine", TORSO, 1.26, 1.42, th=(-94, -86), off=0.008, mat="glow", thick=0.004)
 loft("chest_under", "spine", TORSO, 1.234, 1.243, th=(-150, -30), off=0.010, mat="glow", thick=0.004)
@@ -335,6 +369,7 @@ sym("tasset", "hips", TORSO, 0.865, 0.98, th=(-38, 38), off=0.030, mat="graphite
 sym("pauldron", "upper_arm_", PAULDRON, 1.525, 1.36, axis=A, th=(-150, 150), n=2.3, **P)
 sym("pauldron_lame", "upper_arm_", PAULDRON, 1.352, 1.322, axis=A, th=(-140, 140), off=-0.004, n=2.3,
     mat="accent", thick=0.008)
+rivet("pauldron_bolt", "upper_arm_", PAULDRON, 1.41, 0, 0.012, r=0.011, axis=A, n=2.3, mirror=True)
 sym("bicep", "upper_arm_", ARM, 1.252, 1.150, axis=A, th=(-160, -24), off=0.012, n=2.2, **P)
 sym("tricep", "upper_arm_", ARM, 1.26, 1.15, axis=A, th=(22, 158), off=0.012, n=2.2, **P)
 sym("elbow", "forearm_", ARM, 1.165, 1.075, axis=A, th=(38, 142), off=0.022, n=2.2, mat="titanium", thick=0.010)
@@ -345,6 +380,15 @@ sym("wrist_cuff", "forearm_", ARM, 0.875, 0.845, axis=A, off=0.034, mat="titaniu
 sym("hand", "forearm_", HAND, 0.85, 0.703, axis=vert(0.34, -0.005), n=3.5)
 sym("knuckles", "forearm_", HAND, 0.79, 0.735, axis=vert(0.34, -0.005), th=(-62, 62), off=0.006, n=3.5,
     mat="titanium", thick=0.006)
+for i, fy in enumerate((-0.036, -0.012, 0.012, 0.034)):
+    L = 0.072 - abs(fy) * 0.45
+    sym(f"hand_finger{i}", "forearm_", [(0.73, .0105, .0105), (0.70, .010, .010), (0.68, .0095, .0095),
+                                         (0.73 - L, .0075, .0075), (0.724 - L, .002, .002)],
+        0.73, 0.724 - L, axis=(lambda fy_: (lambda k: Vector((0.34 - (0.73 - k) ** 2 * 3.0, fy_ - 0.005, k))))(fy),
+        n=2.0, mat="graphite")
+    for j, z in enumerate((0.70, 0.73 - L * 0.75)):
+        rivet(f"hand_knuckle{i}_{j}", "forearm.L", [(z, .0105, .0105)], z, 0, 0.0,
+              r=0.0045, axis=vert(0.34 - (0.73 - z) ** 2 * 3.0, fy - 0.005), n=2.0, mirror=False)
 sym("thumb", "forearm_", [(0.835, .015, .015), (0.79, .017, .017), (0.765, .013, .013), (0.752, .003, .003)],
     0.835, 0.752, axis=vert(0.328, -0.05), n=2.0)
 # right arm: heavy pulse cannon (replaces the right gauntlet and hand)
@@ -353,12 +397,14 @@ CANNON = [(1.10, .075, .075), (1.06, .105, .100), (0.98, .128, .122), (0.88, .13
 CA = vert(-0.34)
 loft("cannon", "forearm.R", CANNON, 1.10, 0.715, axis=CA, n=2.4)
 loft("cannon_ring_a", "forearm.R", CANNON, 0.995, 0.965, axis=CA, n=2.4, off=0.010, mat="accent", thick=0.010)
-loft("cannon_ring_b", "forearm.R", CANNON, 0.80, 0.745, axis=CA, n=2.4, off=0.012, mat="titanium", thick=0.012)
+loft("cannon_ring_b", "forearm.R", CANNON, 0.80, 0.735, axis=CA, n=2.4, off=0.018, mat="accent", thick=0.016)
 loft("cannon_seam", "forearm.R", CANNON, 1.05, 0.83, axis=CA, th=(-96, -86), n=2.4, off=0.002, mat="glow", thick=0.003)
 loft("cannon_seam_b", "forearm.R", CANNON, 1.05, 0.83, axis=CA, th=(84, 94), n=2.4, off=0.002, mat="glow", thick=0.003)
 loft("cannon_muzzle", "forearm.R", [(0.74, .078, .078), (0.70, .078, .078)], 0.74, 0.70, axis=CA, n=2.0, mat="suit")
-loft("cannon_core", "forearm.R", [(0.712, .062, .062), (0.704, .062, .062), (0.700, .004, .004)],
+loft("cannon_core", "forearm.R", [(0.712, .068, .068), (0.704, .068, .068), (0.700, .004, .004)],
      0.712, 0.700, axis=CA, n=2.0, mat="glow")
+for i in range(6):
+    box(f"cannon_grill{i}", "forearm.R", (-0.34, -0.138, 0.945 - i * 0.017), (0.034, 0.004, 0.0035), "titanium", bevel=0.0015)
 for z in (0.935, 0.905, 0.875):
     box(f"cannon_vent_{int(z*1000)}", "forearm.R", (-0.34 - 0.126, 0.0, z), (0.006, 0.032, 0.009), "vent", bevel=0.003)
 
@@ -384,11 +430,13 @@ sym("boot_toe", "foot_", BOOT, -0.075, -0.235, axis=lambda k: Vector((0.11, k, 0
     th=(20, 160), off=0.007, n=3.4, mat="titanium", thick=0.007)
 sym("boot_band", "foot_", BOOT, 0.06, -0.06, axis=lambda k: Vector((0.11, k, 0.0)), U=X, V=Z,
     th=(-35, 35), off=0.006, n=3.4, mat="accent", thick=0.006)
+disc("knee_disc", "shin_", 0.186, 0.206, 0.0, 0.49, 0.034)
+disc("greave_disc", "shin_", 0.240, 0.256, 0.0, 0.15, 0.036)
+box("sole_trim", "foot_", (0.11, -0.075, 0.031), (0.077, 0.171, 0.006), "accent", bevel=0.003, mirror=True)
 box("sole", "foot_", (0.11, -0.075, 0.012), (0.074, 0.168, 0.012), "suit", bevel=0.006, mirror=True)
 
-for nm in ("hand", "thumb", "knuckles", "vambrace_out", "vambrace_in", "vambrace_seam", "wrist_cuff"):
-    ob = bpy.data.objects.get("VG_" + nm + ".R")
-    if ob:
+for ob in list(bpy.data.objects):
+    if ob.name.endswith(".R") and ob.name.startswith(("VG_hand", "VG_thumb", "VG_knuckles", "VG_vambrace", "VG_wrist_cuff")):
         bpy.data.objects.remove(ob)
 
 # ---- stylised proportions: big helmet, chunky shoulders / gauntlets / boots
@@ -639,9 +687,8 @@ c.key(16, P(root=(0, 0.05, -0.12), spine=(14, 0, 0), head=(-8, 0, 0),
 c.key(20, P(**ready()))
 c.done()
 
-for nm in ("hand", "thumb", "knuckles", "vambrace_out", "vambrace_in", "vambrace_seam", "wrist_cuff"):
-    ob = bpy.data.objects.get("VG_" + nm + ".R")
-    if ob:
+for ob in list(bpy.data.objects):
+    if ob.name.endswith(".R") and ob.name.startswith(("VG_hand", "VG_thumb", "VG_knuckles", "VG_vambrace", "VG_wrist_cuff")):
         bpy.data.objects.remove(ob)
 
 # Pulse shot animation (matches frames of the Shoot clip)

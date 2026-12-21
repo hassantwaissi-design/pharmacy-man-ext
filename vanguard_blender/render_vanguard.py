@@ -42,8 +42,8 @@ floor = bpy.context.active_object
 fm = bpy.data.materials.new("Floor")
 fm.use_nodes = True
 fb = fm.node_tree.nodes["Principled BSDF"]
-fb.inputs["Base Color"].default_value = (0.035, 0.038, 0.045, 1)
-fb.inputs["Roughness"].default_value = 0.35
+fb.inputs["Base Color"].default_value = (0.018, 0.020, 0.024, 1)
+fb.inputs["Roughness"].default_value = 0.5
 floor.data.materials.append(fm)
 
 
@@ -166,12 +166,12 @@ def sheet(paths, cols, title=None, cell_labels=None):
 # ---- 0. hero shot ------------------------------------------------------------------
 pose_action("Idle")
 shot.hide_render = True
-set_cam(22, dist=4.7, h=0.9, z_target=0.97)
+set_cam(22, dist=3.3, h=1.05, z_target=0.93)
 cam.data.lens = 55
 render(f"{OUT}/vanguard_hero.png", 1000, 1300, 1)
 pose_action("Idle")
 pose_action("Victory")
-set_cam(-30, dist=4.9, h=0.7, z_target=1.05)
+set_cam(-30, dist=3.8, h=0.9, z_target=1.15)
 render(f"{OUT}/vanguard_hero2.png", 1000, 1300, 60)
 cam.data.lens = 85
 print("hero done")

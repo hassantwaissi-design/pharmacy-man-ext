@@ -9,6 +9,7 @@ from mathutils import Vector, Matrix
 MODE = "COMBAT_RECOIL"   # الخيارات: "COMBAT_RECOIL" | "GRAVITY_DROP" | "WALK_CYCLE"
 FPS = 30
 GRAVITY = 9.81           # تسارع الجاذبية (م/ث²)
+GLOW_SCALE = 0.45        # قيم التوهج مضبوطة على خامات الإصدار المحسّن (القوة الأساسية 7 بدل 16)
 SUBSTEPS = 8             # خطوات التكامل الفيزيائي الفرعية داخل كل فريم لثبات الحسابات
 
 # أبعاد الساقين المطابقة تماماً لسكربت بناء شخصيتك الأصلية
@@ -96,7 +97,7 @@ def key_emission(mat_name, strength, frame, clear_first=False):
         if node.type == 'BSDF_PRINCIPLED':
             sock = node.inputs.get("Emission Strength")
             if sock is not None:
-                sock.default_value = float(strength)
+                sock.default_value = float(strength) * GLOW_SCALE
                 sock.keyframe_insert(data_path="default_value", frame=frame)
 
 
@@ -593,7 +594,7 @@ def simulate_gravity_drop(joints, rest, fx_col):
         cam = joints.get("Main_Camera")
         if cam:
             cl = rest["Main_Camera"][0]
-            cam.location = (cl.x, cl.y, cl.z + v_cz * 0.06)
+            cam.location = (cl.x, cl.y, cl.z + v_cz * 0.02)   # اهتزاز أخف للكاميرا عند الارتطام
             cam.keyframe_insert("location", frame=f)
 
         key_emission("Mat_Glow_IceCyan", glow, f)

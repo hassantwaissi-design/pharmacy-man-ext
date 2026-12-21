@@ -88,6 +88,10 @@ def make_pbr_material(
     clearcoat=0.4,
     emission_color=None,
     emission_strength=0.0,
+    wear=0.0,
+    scratches=0.0,
+    carbon=False,
+    wear_color=(0.42, 0.44, 0.47),
 ):
     if name in bpy.data.materials:
         return bpy.data.materials[name]
@@ -148,8 +152,95 @@ def make_pbr_material(
             links.new(noise.outputs["Fac"], bump.inputs["Height"])
             links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
+    add_surface_detail(nodes, links, bsdf, base_color, roughness, wear, scratches, carbon, wear_color)
     links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
+
+
+def add_surface_detail(nodes, links, bsdf, base_color, roughness, wear, scratches, carbon, wear_color):
+    """اهتراء الحواف (Pointiness) + خدوش طولية + نسيج كربون: تفاصيل الخامة المعدنية الحقيقية."""
+    if wear <= 0.0 and scratches <= 0.0 and not carbon:
+        return
+    tc = nodes.new("ShaderNodeTexCoord")
+    mask = None
+
+    def math_node(op, a, b):
+        m = nodes.new("ShaderNodeMath")
+        m.operation = op
+        for i, v in enumerate((a, b)):
+            if isinstance(v, (int, float)):
+                m.inputs[i].default_value = v
+            else:
+                links.new(v, m.inputs[i])
+        return m.outputs[0]
+
+    if wear > 0.0:
+        # الحواف البارزة فقط (Pointiness) مقطّعة بضجيج لتبدو كتقشّر طلاء حقيقي
+        geo = nodes.new("ShaderNodeNewGeometry")
+        ramp = nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.535
+        ramp.color_ramp.elements[1].position = 0.585
+        links.new(geo.outputs["Pointiness"], ramp.inputs["Fac"])
+        chip = nodes.new("ShaderNodeTexNoise")
+        chip.inputs["Scale"].default_value = 28.0
+        chip.inputs["Detail"].default_value = 6.0
+        links.new(tc.outputs["Object"], chip.inputs["Vector"])
+        chip_r = nodes.new("ShaderNodeMapRange")
+        chip_r.inputs["From Min"].default_value = 0.52
+        chip_r.inputs["From Max"].default_value = 0.62
+        links.new(chip.outputs["Fac"], chip_r.inputs["Value"])
+        edge = math_node("MULTIPLY", ramp.outputs["Color"], chip_r.outputs["Result"])
+        mask = math_node("MULTIPLY", edge, wear)
+
+    if scratches > 0.0:
+        # خدوش رفيعة ممتدة (ضجيج مضغوط على محور واحد)
+        mp = nodes.new("ShaderNodeMapping")
+        mp.inputs["Scale"].default_value = (1.0, 1.0, 45.0)
+        mp.inputs["Rotation"].default_value = (0.4, 0.9, 0.2)
+        links.new(tc.outputs["Object"], mp.inputs["Vector"])
+        sn = nodes.new("ShaderNodeTexNoise")
+        sn.inputs["Scale"].default_value = 22.0
+        sn.inputs["Detail"].default_value = 3.0
+        links.new(mp.outputs["Vector"], sn.inputs["Vector"])
+        sr = nodes.new("ShaderNodeMapRange")
+        sr.inputs["From Min"].default_value = 0.70
+        sr.inputs["From Max"].default_value = 0.72
+        links.new(sn.outputs["Fac"], sr.inputs["Value"])
+        scr = math_node("MULTIPLY", sr.outputs["Result"], scratches * 0.35)
+        mask = scr if mask is None else math_node("MAXIMUM", mask, scr)
+
+    if mask is not None:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = 'RGBA'
+        mix.inputs[6].default_value = (*base_color, 1.0)
+        mix.inputs[7].default_value = (*wear_color, 1.0)
+        links.new(mask, mix.inputs["Factor"])
+        links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+        # المعدن المكشوف أخشن قليلاً من الطلاء المصقول
+        r_in = bsdf.inputs["Roughness"]
+        prev = r_in.links[0].from_socket if r_in.is_linked else roughness
+        links.new(math_node("ADD", prev, math_node("MULTIPLY", mask, 0.22)), r_in)
+        # الطبقة الشفافة (Coat) تزول مكان التقشّر
+        for cn in ("Coat Weight", "Clearcoat"):
+            if cn in bsdf.inputs:
+                cw = bsdf.inputs[cn].default_value
+                links.new(math_node("MULTIPLY", math_node("SUBTRACT", 1.0, mask), cw), bsdf.inputs[cn])
+                break
+
+    if carbon:
+        # نسيج ألياف الكربون المحبوك (Twill) للبدلة الداخلية
+        ch = nodes.new("ShaderNodeTexChecker")
+        ch.inputs["Scale"].default_value = 260.0
+        ch.inputs["Color1"].default_value = (*base_color, 1.0)
+        ch.inputs["Color2"].default_value = tuple(min(1.0, c * 2.2) for c in base_color) + (1.0,)
+        links.new(tc.outputs["Object"], ch.inputs["Vector"])
+        if not bsdf.inputs["Base Color"].is_linked:
+            links.new(ch.outputs["Color"], bsdf.inputs["Base Color"])
+        bp = nodes.new("ShaderNodeBump")
+        bp.inputs["Strength"].default_value = 0.22
+        bp.inputs["Distance"].default_value = 0.0008
+        links.new(ch.outputs["Fac"], bp.inputs["Height"])
+        links.new(bp.outputs["Normal"], bsdf.inputs["Normal"])
 
 
 def create_materials():
@@ -157,27 +248,32 @@ def create_materials():
         # الدرع الأسود الأوبسيدي اللامع
         "obsidian": make_pbr_material(
             "Mat_Armor_Obsidian", (0.018, 0.020, 0.026),
-            metallic=0.88, roughness=0.17, noise_scale=70.0, rough_var=0.06, bump_strength=0.022, clearcoat=0.85
+            metallic=0.88, roughness=0.17, noise_scale=70.0, rough_var=0.06, bump_strength=0.022, clearcoat=0.85,
+            wear=0.7, scratches=0.5
         ),
         # الأجزاء المطفية/الكربون للبطن والبدلة الداخلية
         "undersuit": make_pbr_material(
             "Mat_Undersuit_Carbon", (0.032, 0.035, 0.042),
-            metallic=0.35, roughness=0.52, noise_scale=180.0, rough_var=0.07, bump_strength=0.055, clearcoat=0.05
+            metallic=0.35, roughness=0.52, noise_scale=180.0, rough_var=0.07, bump_strength=0.0, clearcoat=0.05,
+            carbon=True
         ),
         # الكروم الفضي المصقول (الفك، الحزام، الركبتين، حواف المدفع)
         "chrome": make_pbr_material(
             "Mat_Metal_Chrome", (0.58, 0.61, 0.67),
-            metallic=0.96, roughness=0.22, noise_scale=95.0, rough_var=0.05, bump_strength=0.020, clearcoat=0.25
+            metallic=0.96, roughness=0.26, noise_scale=95.0, rough_var=0.06, bump_strength=0.020, clearcoat=0.1,
+            scratches=0.5, wear_color=(0.80, 0.82, 0.85)
         ),
         # المعدن الرمادي الداكن للمفاصل وأغلفة المدفع والكاحلين
         "gunmetal": make_pbr_material(
             "Mat_Metal_Gunmetal", (0.12, 0.13, 0.155),
-            metallic=0.90, roughness=0.32, noise_scale=110.0, rough_var=0.06, bump_strength=0.030, clearcoat=0.15
+            metallic=0.90, roughness=0.32, noise_scale=110.0, rough_var=0.06, bump_strength=0.030, clearcoat=0.15,
+            wear=0.6, scratches=0.5, wear_color=(0.48, 0.50, 0.53)
         ),
         # النحاسي البرتقالي المصقول (حلقات العضدين، طوق المدفع، حافة النعل)
         "orange_metal": make_pbr_material(
             "Mat_Accent_CopperOrange", (0.88, 0.36, 0.08),
-            metallic=0.94, roughness=0.24, noise_scale=85.0, rough_var=0.05, bump_strength=0.024, clearcoat=0.30
+            metallic=0.94, roughness=0.24, noise_scale=85.0, rough_var=0.05, bump_strength=0.024, clearcoat=0.30,
+            wear=1.0, scratches=0.5, wear_color=(0.60, 0.58, 0.55)
         ),
         # النعل المطاطي السفلي
         "rubber": make_pbr_material(
@@ -186,20 +282,31 @@ def create_materials():
         ),
         # الإضاءة البيضاء المزرقة الجليدية (القناع، الصدر، الحزام، الساعد، المدفع، المنصة)
         "glow_ice": make_pbr_material(
-            "Mat_Glow_IceCyan", (0.68, 0.94, 1.0),
+            "Mat_Glow_IceCyan", (0.30, 0.82, 1.0),
             metallic=0.0, roughness=0.08, noise_scale=0.0, rough_var=0.0, bump_strength=0.0, clearcoat=0.6,
-            emission_color=(0.55, 0.90, 1.0), emission_strength=16.0
+            emission_color=(0.22, 0.78, 1.0), emission_strength=7.0
         ),
         # الإضاءة البرتقالية الكهرمانية الدافئة (مربعات الساقين الأمامية)
         "glow_amber": make_pbr_material(
             "Mat_Glow_Amber", (1.0, 0.56, 0.14),
             metallic=0.0, roughness=0.10, noise_scale=0.0, rough_var=0.0, bump_strength=0.0, clearcoat=0.5,
-            emission_color=(1.0, 0.48, 0.08), emission_strength=13.5
+            emission_color=(1.0, 0.45, 0.08), emission_strength=6.0
         ),
         # سطح المنصة الدائرية الداكنة
         "pedestal": make_pbr_material(
-            "Mat_Pedestal_Dark", (0.048, 0.052, 0.060),
-            metallic=0.78, roughness=0.28, noise_scale=48.0, rough_var=0.08, bump_strength=0.030, clearcoat=0.20
+            "Mat_Pedestal_Dark", (0.022, 0.024, 0.028),
+            metallic=0.70, roughness=0.42, noise_scale=48.0, rough_var=0.10, bump_strength=0.030, clearcoat=0.10,
+            wear=0.5, scratches=0.5, wear_color=(0.20, 0.21, 0.23)
+        ),
+        # أرضية الاستوديو المطفية
+        "floor": make_pbr_material(
+            "Mat_Studio_Floor", (0.020, 0.021, 0.024),
+            metallic=0.0, roughness=0.55, noise_scale=20.0, rough_var=0.08, bump_strength=0.0, clearcoat=0.0
+        ),
+        # خطوط فواصل الألواح الغائرة
+        "seam": make_pbr_material(
+            "Mat_Panel_Seam", (0.004, 0.004, 0.005),
+            metallic=0.2, roughness=0.65, noise_scale=0.0, rough_var=0.0, bump_strength=0.0, clearcoat=0.0
         ),
     }
 
@@ -430,13 +537,40 @@ def make_tube(name, points, radius=0.006, mat=None, col=None, parent=None, cycli
     return obj
 
 
+def seam_ring(name, radius, z, mats, col, parent, location_xy=(0.0, 0.0), rotation=(0.0, 0.0, 0.0), minor=0.0022):
+    """خط فاصل غائر رفيع يلتف حول قطعة درع (Panel line)."""
+    return make_torus(
+        name, major_r=radius, minor_r=minor, major_seg=48, minor_seg=6,
+        location=(location_xy[0], location_xy[1], z), rotation=rotation,
+        mat=mats["seam"], col=col, parent=parent
+    )
+
+
+def vent_grill(name, center, mats, col, parent, count=5, size=(0.050, 0.010, 0.006), gap=0.011, rotation=(0, 0, 0), frame=True):
+    """شبكة فتحات تبريد: إطار معدني + شرائح سوداء."""
+    cx, cy, cz = center
+    if frame:
+        make_box(
+            name + "_Frame", size=(size[0] + 0.014, size[1], count * gap + 0.010),
+            location=(cx, cy + 0.002, cz), rotation=rotation,
+            mat=mats["gunmetal"], col=col, parent=parent, bevel_width=0.002
+        )
+    for i in range(count):
+        dz = (i - (count - 1) / 2.0) * gap
+        make_box(
+            f"{name}_{i}", size=(size[0], size[1], size[2]),
+            location=(cx, cy - 0.002, cz + dz), rotation=rotation,
+            mat=mats["seam"], col=col, parent=parent
+        )
+
+
 # ==============================================================================
 # 4. المنصة الدائرية بالحلقة المضيئة
 # ==============================================================================
 def build_pedestal(mats, col):
     make_cyl(
         "Pedestal_Outer_Base", r1=0.63, r2=0.60, height=0.052, segments=72,
-        location=(0, 0, -0.044), mat=mats["gunmetal"], col=col, bevel_width=0.008, bevel_segments=3
+        location=(0, 0, -0.044), mat=mats["pedestal"], col=col, bevel_width=0.008, bevel_segments=3
     )
     make_cyl(
         "Pedestal_Inner_Plate", r1=0.52, r2=0.51, height=0.024, segments=72,
@@ -453,8 +587,9 @@ def build_pedestal(mats, col):
         make_box(
             f"Pedestal_Clasp_{i}", size=(0.042, 0.026, 0.014),
             location=(px, py, -0.018), rotation=(0, 0, ang),
-            mat=mats["chrome"], col=col, bevel_width=0.002
+            mat=mats["gunmetal"], col=col, bevel_width=0.002
         )
+    seam_ring("Pedestal_Seam", 0.585, -0.018, mats, col, None)
 
 
 # ==============================================================================
@@ -555,6 +690,20 @@ def build_torso_and_pelvis(root, mats, col):
             mat=mats["chrome"], col=col, parent=chest
         )
 
+    # فتحات تبريد صغيرة أعلى الصدر + فواصل ألواح الصدر
+    for side in (-1, 1):
+        t = "L" if side > 0 else "R"
+        vent_grill(
+            f"Chest_Vent_{t}", (side * 0.092, -0.140, 0.196), mats, col, chest, count=4,
+            size=(0.040, 0.010, 0.005), gap=0.010, rotation=(math.radians(-14), 0.0, side * math.radians(-18))
+        )
+        make_tube(
+            f"Chest_Seam_{t}",
+            [(side * 0.035, -0.152, 0.215), (side * 0.060, -0.150, 0.150), (side * 0.075, -0.146, 0.098), (side * 0.150, -0.100, 0.090)],
+            radius=0.0022, mat=mats["seam"], col=col, parent=chest
+        )
+    seam_ring("Waist_Seam", 0.142, 0.0, mats, col, chest)
+
     # ظهر أنيق مدرّع بفقرات كرومية وشريط طاقة عمودي رفيع (بدون أجنحة)
     make_box(
         "Back_Spine_Plate", size=(0.115, 0.044, 0.165),
@@ -625,6 +774,26 @@ def build_helmet_head(chest, mats, col):
         solidify=0.011, mat=mats["chrome"], col=col, parent=head, bevel_width=0.003
     )
 
+    # ألواح الخدّين المعدنية بفتحات تهوية (كما في الصورة المرجعية)
+    for side in (-1, 1):
+        t = "L" if side > 0 else "R"
+        th = (32, 62) if side > 0 else (-62, -32)
+        make_arc_plate(
+            f"Helmet_Cheek_Plate_{t}", center=hc, radii=(rx + 0.004, ry + 0.004, rz + 0.003),
+            theta_deg=th, phi_deg=(-36, -3), seg_u=10, seg_v=8,
+            solidify=0.009, mat=mats["gunmetal"], col=col, parent=head, bevel_width=0.002
+        )
+    # لوح جبهة مثلثي صغير أسفل الزعنفة
+    make_loft(
+        "Helmet_Brow_Wedge",
+        rings=[
+            (0.0, -0.150, 0.205, 0.026, 0.010, 0.6),
+            (0.0, -0.138, 0.255, 0.012, 0.012, 0.6),
+        ],
+        segments=12, mat=mats["gunmetal"], col=col, parent=head, bevel_width=0.002
+    )
+    seam_ring("Helmet_Seam_Back", 0.150, 0.145, mats, col, head, location_xy=(0.0, 0.035), rotation=(0.0, math.pi / 2.0, 0.0), minor=0.0018)
+
     # الزعنفة المركزية الحادة الصغيرة أعلى تاج الخوذة
     make_loft(
         "Helmet_Crown_Crest",
@@ -686,6 +855,14 @@ def build_shoulder_and_bicep(shoulder_parent, side, mats, col):
         location=(side * 0.072, -0.082, 0.005), rotation=(math.pi / 2.0, 0.0, side * math.radians(-22)),
         mat=mats["chrome"], col=col, parent=shoulder_parent
     )
+    # فواصل ألواح قبة الكتف + شريط معدني
+    seam_ring(f"Shoulder_Seam_A_{tag}", 0.094, 0.018, mats, col, shoulder_parent, location_xy=(side * 0.042, 0.0), rotation=(0.0, math.pi / 2.0, 0.0))
+    seam_ring(f"Shoulder_Seam_B_{tag}", 0.090, 0.030, mats, col, shoulder_parent, location_xy=(side * 0.042, 0.0))
+    make_cyl(
+        f"Shoulder_Band_{tag}", r1=0.097, r2=0.094, height=0.020, segments=40,
+        location=(side * 0.042, 0.0, -0.030), mat=mats["gunmetal"], col=col, parent=shoulder_parent, bevel_width=0.003
+    )
+
     # الحلقة النحاسية البرتقالية المميزة على العضد العلوي (Signature Theme)
     make_torus(
         f"Bicep_Orange_Ring_{tag}", major_r=0.060, minor_r=0.016, scale_z=0.95, major_seg=36, minor_seg=14,
@@ -760,8 +937,8 @@ def build_right_arm_cannon(chest, mats, col):
     )
     # زعانف التوربين الداخلية + نواة البلازما المضيئة
     make_cyl(
-        "Cannon_Bore_Dark", r1=0.094, r2=0.088, height=0.055, segments=36,
-        location=(0, 0, -0.292), mat=mats["obsidian"], col=col, parent=el
+        "Cannon_Bore_Dark", r1=0.094, r2=0.088, height=0.040, segments=36,
+        location=(0, 0, -0.282), mat=mats["obsidian"], col=col, parent=el
     )
     for i in range(12):
         ang = 2.0 * math.pi * i / 12.0
@@ -773,8 +950,34 @@ def build_right_arm_cannon(chest, mats, col):
         )
     make_cyl(
         "Cannon_Core_Glow", r1=0.062, r2=0.052, height=0.022, segments=32,
-        location=(0, 0, -0.308), mat=mats["glow_ice"], col=col, parent=el, bevel_width=0.004
+        location=(0, 0, -0.304), mat=mats["glow_ice"], col=col, parent=el, bevel_width=0.004
     )
+    # حلقة طاقة داخلية + ضوء نقطي يضيء ما حول الفوهة
+    make_torus(
+        "Cannon_Energy_Ring", major_r=0.046, minor_r=0.006, major_seg=36, minor_seg=8,
+        location=(0, 0, -0.318), mat=mats["glow_ice"], col=col, parent=el
+    )
+    ld = bpy.data.lights.new("Cannon_Muzzle_Light_Data", type='POINT')
+    ld.energy = 6.0
+    ld.color = (0.35, 0.82, 1.0)
+    ld.shadow_soft_size = 0.05
+    lo = bpy.data.objects.new("Cannon_Muzzle_Light", ld)
+    lo.location = (0, 0, -0.36)
+    link_to_col(lo, col)
+    lo.parent = el
+    lo.matrix_parent_inverse = Matrix.Identity(4)
+    # حلقة خلفية برتقالية + شبكات تبريد جانبية مستطيلة
+    make_torus(
+        "Cannon_Rear_Orange_Ring", major_r=0.100, minor_r=0.012, major_seg=40, minor_seg=12,
+        location=(0, 0, -0.040), mat=mats["orange_metal"], col=col, parent=el
+    )
+    for gi, ang in enumerate((math.radians(20), math.radians(-20), math.radians(200))):
+        g = create_empty(f"Cannon_Grill_Pivot_{gi}", location=(math.cos(ang) * 0.122, math.sin(ang) * 0.122, -0.150),
+                         rotation=(0.0, 0.0, ang + math.pi / 2.0), parent=el, col=col, size=0.01)
+        vent_grill(f"Cannon_Grill_{gi}", (0.0, 0.0, 0.0), mats, col, g, count=6,
+                   size=(0.044, 0.010, 0.006), gap=0.012)
+    seam_ring("Cannon_Seam_A", 0.123, -0.095, mats, col, el)
+    seam_ring("Cannon_Seam_B", 0.121, -0.210, mats, col, el)
 
 
 # ==============================================================================
@@ -831,14 +1034,16 @@ def build_left_arm_gauntlet(chest, mats, col):
         "Hand_Palm_L", size=(0.068, 0.062, 0.076),
         location=(0.0, -0.002, -0.036), mat=mats["obsidian"], col=col, parent=wrist, bevel_width=0.010
     )
-    curl_1 = math.radians(-22) if POSE == "HEROIC" else math.radians(-8)
-    curl_2 = math.radians(-26) if POSE == "HEROIC" else math.radians(-10)
+    # زاوية موجبة حول Y تطوي الأصابع نحو الكف (-X) بدل فتحها للخارج
+    curl_1 = math.radians(24) if POSE == "HEROIC" else math.radians(8)
+    curl_2 = math.radians(32) if POSE == "HEROIC" else math.radians(10)
     for idx in range(4):
         fy = -0.024 + idx * 0.016
-        fp1 = create_empty(f"Finger_{idx}_A", location=(0.018, fy, -0.076), rotation=(0.0, curl_1, 0.0), parent=wrist, col=col)
-        make_cyl(f"Finger_{idx}_S1", r1=0.009, r2=0.008, height=0.040, segments=12, location=(0, 0, -0.018), mat=mats["gunmetal"], col=col, parent=fp1, bevel_width=0.002)
+        fp1 = create_empty(f"Finger_{idx}_A", location=(0.010, fy, -0.074), rotation=(0.0, curl_1, 0.0), parent=wrist, col=col)
+        make_sphere(f"Knuckle_{idx}", radius=0.0105, seg_u=12, seg_v=8, location=(0, 0, 0), mat=mats["chrome"], col=col, parent=fp1)
+        make_cyl(f"Finger_{idx}_S1", r1=0.0105, r2=0.0095, height=0.040, segments=12, location=(0, 0, -0.018), mat=mats["obsidian"], col=col, parent=fp1, bevel_width=0.002)
         fp2 = create_empty(f"Finger_{idx}_B", location=(0, 0, -0.036), rotation=(0.0, curl_2, 0.0), parent=fp1, col=col)
-        make_cyl(f"Finger_{idx}_S2", r1=0.008, r2=0.0065, height=0.034, segments=12, location=(0, 0, -0.015), mat=mats["obsidian"], col=col, parent=fp2, bevel_width=0.002)
+        make_cyl(f"Finger_{idx}_S2", r1=0.0095, r2=0.0075, height=0.034, segments=12, location=(0, 0, -0.015), mat=mats["gunmetal"], col=col, parent=fp2, bevel_width=0.002)
 
     th = create_empty("Thumb_L", location=(-0.028, -0.032, -0.044), rotation=(math.radians(-30), math.radians(-22), 0.0), parent=wrist, col=col)
     make_cyl("Thumb_S1", r1=0.010, r2=0.0085, height=0.045, segments=12, location=(0, 0, -0.022), mat=mats["gunmetal"], col=col, parent=th, bevel_width=0.002)
@@ -867,6 +1072,14 @@ def build_leg(pelvis, side, mats, col):
         segments=28, mat=mats["obsidian"], col=col, parent=hip, bevel_width=0.004, subsurf=1
     )
 
+    # لوح فخذ أمامي بارز + فواصل
+    make_box(
+        f"Thigh_Front_Plate_{tag}", size=(0.080, 0.030, 0.150),
+        location=(0.0, -0.066, -0.150), rotation=(math.radians(2), 0.0, 0.0),
+        mat=mats["obsidian"], col=col, parent=hip, bevel_width=0.010, bevel_segments=3
+    )
+    seam_ring(f"Thigh_Seam_{tag}", 0.071, -0.080, mats, col, hip)
+
     # مفصل الركبة الميكانيكي + واقي الركبة الكرومي الحاد
     knee = create_empty(f"Knee_{tag}", location=(0.0, 0.0, -0.325), rotation=knee_rot, parent=hip, col=col)
     make_cyl(
@@ -880,6 +1093,20 @@ def build_leg(pelvis, side, mats, col):
         mat=mats["chrome"], col=col, parent=knee, bevel_width=0.008, bevel_segments=3
     )
 
+    # أقراص الركبة الجانبية الدائرية (مثل الصورة المرجعية)
+    for s2 in (-1, 1):
+        ry2 = math.pi / 2.0 if s2 > 0 else -math.pi / 2.0
+        make_cyl(
+            f"Knee_Pod_{tag}_{s2}", r1=0.040, r2=0.034, height=0.020, segments=28,
+            location=(s2 * 0.066, 0.004, 0.0), rotation=(0, ry2, 0),
+            mat=mats["gunmetal"], col=col, parent=knee, bevel_width=0.003
+        )
+        make_cyl(
+            f"Knee_Pod_Cap_{tag}_{s2}", r1=0.020, r2=0.018, height=0.012, segments=20,
+            location=(s2 * 0.078, 0.004, 0.0), rotation=(0, ry2, 0),
+            mat=mats["chrome"], col=col, parent=knee, bevel_width=0.002
+        )
+
     # الحذاء السفلي المتسع للأسفل (Flared Bell-Boot)
     make_loft(
         f"Shin_Flared_Boot_{tag}",
@@ -891,6 +1118,15 @@ def build_leg(pelvis, side, mats, col):
         ],
         segments=36, mat=mats["obsidian"], col=col, parent=knee, bevel_width=0.006, subsurf=1
     )
+
+    # لوح معدني أمامي أعلى الساق + فواصل
+    make_box(
+        f"Shin_Upper_Plate_{tag}", size=(0.074, 0.022, 0.080),
+        location=(0.0, -0.090, -0.055), rotation=(math.radians(-8), 0, 0),
+        mat=mats["gunmetal"], col=col, parent=knee, bevel_width=0.006, bevel_segments=2
+    )
+    seam_ring(f"Shin_Seam_A_{tag}", 0.098, -0.100, mats, col, knee, location_xy=(0.0, -0.010))
+    seam_ring(f"Shin_Seam_B_{tag}", 0.128, -0.290, mats, col, knee, location_xy=(0.0, -0.012))
 
     # المربع الكهرماني البرتقالي المضيء المميز أمام كل ساق
     make_box(
@@ -997,7 +1233,7 @@ def setup_studio(col):
     # أرضية عاكسة ناعمة أسفل المنصة لالتقاط وهج الإضاءة
     make_cyl(
         "Studio_Floor", r1=8.0, r2=8.0, height=0.02, segments=64,
-        location=(0, 0, -0.080), mat=mats_global["pedestal"], col=col
+        location=(0, 0, -0.080), mat=mats_global["floor"], col=col
     )
 
     def add_area_light(name, location, target, energy, size, color):
@@ -1016,6 +1252,9 @@ def setup_studio(col):
     add_area_light("Fill_Light", (2.5, -2.1, 1.9), (0, 0, 0.95), energy=115.0, size=2.4, color=(0.86, 0.93, 1.0))
     add_area_light("Rim_Light_Cool", (1.2, 2.6, 2.5), (0, 0, 1.15), energy=280.0, size=1.4, color=(0.68, 0.90, 1.0))
     add_area_light("Rim_Light_Warm", (-2.2, 2.0, 1.7), (0, 0, 0.90), energy=130.0, size=1.3, color=(1.0, 0.78, 0.56))
+    # إضاءة دافئة ناعمة على الأرضية (التدرج الدافئ في الصورة المرجعية)
+    add_area_light("Floor_Warm_Bounce", (2.6, -0.6, 0.6), (0, 0, 0.0), energy=70.0, size=3.0, color=(1.0, 0.78, 0.55))
+    add_area_light("Top_Light", (0.0, -0.4, 3.4), (0, 0, 1.0), energy=140.0, size=1.2, color=(1.0, 1.0, 1.0))
 
     cam_data = bpy.data.cameras.new("Main_Camera_Data")
     cam_data.lens = 50.0
@@ -1031,19 +1270,23 @@ def setup_studio(col):
     scene.render.resolution_y = RENDER_HEIGHT
     scene.render.resolution_percentage = 100
 
-    engines = [e.identifier for e in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items]
-    if 'CYCLES' in engines:
+    # ضبط Cycles مباشرة (فحص قائمة المحركات يفشل عند التشغيل بدون واجهة)
+    try:
         scene.render.engine = 'CYCLES'
         scene.cycles.samples = CYCLES_SAMPLES
-        try:
-            scene.cycles.use_denoising = True
-        except Exception:
-            pass
-    try:
-        scene.view_settings.view_transform = 'AgX'
-        scene.view_settings.look = 'AgX - Medium High Contrast'
+        scene.cycles.use_denoising = True
     except Exception:
         pass
+    try:
+        scene.view_settings.view_transform = 'AgX'
+    except Exception:
+        pass
+    for look in ('AgX - Medium High Contrast', 'Medium High Contrast'):
+        try:
+            scene.view_settings.look = look
+            break
+        except Exception:
+            pass
 
 
 # ==============================================================================

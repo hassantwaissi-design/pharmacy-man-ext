@@ -9,7 +9,6 @@ from mathutils import Vector, Matrix
 MODE = "COMBAT_RECOIL"   # الخيارات: "COMBAT_RECOIL" | "GRAVITY_DROP" | "WALK_CYCLE"
 FPS = 30
 GRAVITY = 9.81           # تسارع الجاذبية (م/ث²)
-GLOW_SCALE = 0.45        # قيم التوهج مضبوطة على خامات الإصدار المحسّن (القوة الأساسية 7 بدل 16)
 SUBSTEPS = 8             # خطوات التكامل الفيزيائي الفرعية داخل كل فريم لثبات الحسابات
 
 # أبعاد الساقين المطابقة تماماً لسكربت بناء شخصيتك الأصلية
@@ -93,11 +92,15 @@ def key_emission(mat_name, strength, frame, clear_first=False):
         return
     if clear_first and mat.node_tree.animation_data:
         mat.node_tree.animation_data_clear()
+    # القيم في هذا الملف مكتوبة على أساس 16 / 13.5، فنقيسها على قوة الخامة الفعلية
+    ref = 13.5 if "Amber" in mat_name else 16.0
     for node in mat.node_tree.nodes:
         if node.type == 'BSDF_PRINCIPLED':
+            if "phys_base_glow" not in mat:
+                mat["phys_base_glow"] = float(node.inputs["Emission Strength"].default_value)
             sock = node.inputs.get("Emission Strength")
             if sock is not None:
-                sock.default_value = float(strength) * GLOW_SCALE
+                sock.default_value = float(strength) * mat["phys_base_glow"] / ref
                 sock.keyframe_insert(data_path="default_value", frame=frame)
 
 
@@ -162,6 +165,9 @@ def create_plasma_bolt(name, col, radius_xy=0.048, length_z=0.19):
 def create_point_light(name, col, color=(0.45, 0.90, 1.0), radius=0.08):
     ld = bpy.data.lights.new(name + "_Data", type='POINT')
     ld.color = color
+    glow = bpy.data.materials.get("Mat_Glow_IceCyan")   # لون الضوء يتبع لون طاقة الشخصية
+    if glow:
+        ld.color = glow.node_tree.nodes["Principled BSDF"].inputs["Emission Color"].default_value[:3]
     ld.shadow_soft_size = radius
     ld.energy = 0.0
     lo = bpy.data.objects.new(name, ld)
